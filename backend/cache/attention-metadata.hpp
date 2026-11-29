@@ -29,9 +29,10 @@ enum class AttentionVariant { Full, MLA };
 /// Graph tensors of one token budget T. Builders declare alternatives; only
 /// nodes reachable from graph outputs become executable inputs.
 struct AttentionInputs {
-  int64_t tokens     = 0;
-  int64_t slots      = 0;
-  int64_t block_size = 0; // Zero for unaligned dense storage.
+  int64_t tokens         = 0;
+  int64_t slots          = 0;
+  int64_t block_size     = 0; // Zero for unaligned dense storage.
+  bool    compact_decode = false;
   // INT64 [T]: scatter destination of each row, shared by every token pool.
   std::optional<forch::Tensor> write_rows;
   std::optional<forch::Tensor> eager_mask;    // FP32 [T, rows], 0 / -inf.
@@ -68,21 +69,24 @@ public:
     return map_.slots() + (tq + chunk - 1) / chunk;
   }
 
-  /// Build-time placeholders for token budget tq, memoized per budget.
-  const AttentionInputs &inputs(int64_t tq) {
-    if (auto it = groups_.find(tq); it != groups_.end())
+  /// Build-time placeholders for token budget tq, memoized per (tq, compact_decode).
+  const AttentionInputs &inputs(int64_t tq, bool compact_decode = false) {
+    const auto key = std::make_pair(tq, compact_decode);
+    if (auto it = groups_.find(key); it != groups_.end())
       return it->second;
     if (tq <= 0)
       throw forch::exception(
         "attention metadata: token budget must be positive");
     const auto      b    = map_.slots();
     const auto      rows = map_.storage_rows();
-    const auto      name = name_ + "_t" + std::to_string(tq);
+    const auto      name = name_ + (compact_decode ? "_cd" : "_t")
+      + std::to_string(tq);
     AttentionInputs in;
-    in.tokens     = tq;
-    in.slots      = b;
-    in.block_size = map_.block_size();
-    in.write_rows = forch::op::create_input({tq}, forch::DType::INT64, true)
+    in.tokens         = tq;
+    in.slots          = b;
+    in.block_size     = map_.block_size();
+    in.compact_decode = compact_decode;
+    in.write_rows     = forch::op::create_input({tq}, forch::DType::INT64, true)
                       .set_name(name + "_write_rows");
     in.eager_mask = forch::op::create_input({tq, rows}, forch::DType::FP32)
                       .set_name(name + "_eager_mask");
@@ -96,8 +100,9 @@ public:
     in.kv_lengths =
       forch::op::create_input({sequences}, forch::DType::INT64, true)
         .set_name(name + "_kv_lengths");
+    const int64_t decode_b = compact_decode ? tq : b;
     in.decode_kv_lengths =
-      forch::op::create_input({b}, forch::DType::INT64, true)
+      forch::op::create_input({decode_b}, forch::DType::INT64, true)
         .set_name(name + "_decode_kv_lengths");
     if (map_.block_size()) {
       const auto stride = map_.slot_stride();
@@ -105,20 +110,25 @@ public:
         in.decode_mask =
           forch::op::create_input({b, 1, stride}, forch::DType::INT8)
             .set_name(name + "_decode_mask");
-      else if (tq > b && tq % b == 0)
+      else if (!compact_decode && tq > b && tq % b == 0)
         in.decode_mask =
           forch::op::create_input({b, 1, tq / b, stride}, forch::DType::INT8)
             .set_name(name + "_decode_mask");
       in.block_table      = table_input(sequences);
-      in.slot_block_table = table_input(b);
+      in.slot_block_table = compact_decode
+        ? forch::op::create_input(
+            {tq, map_.table_columns()}, forch::DType::INT32)
+            .set_name(name + "_compact_blocks")
+        : table_input(b);
     }
-    return groups_.emplace(tq, std::move(in)).first->second;
+    return groups_.emplace(key, std::move(in)).first->second;
   }
 
   /// Runtime values for one step plan under the selected scheme.
   void feed(const std::vector<int64_t> &counts, int64_t tq, PackType pack,
-    AttentionType type, forch::TensorList &out) const {
-    const auto &in = groups_.at(tq);
+    AttentionType type, forch::TensorList &out,
+    bool compact_decode = false) const {
+    const auto &in = groups_.at(std::make_pair(tq, compact_decode));
     out.push_back(
       forch::op::load_from_vector(map_.write_rows(counts, tq, pack), {tq})
         .set_name(in.write_rows->get_name()));
@@ -143,6 +153,10 @@ public:
       if ((type == AttentionType::PagedBSND) != map_.paged())
         throw forch::exception(
           "attention metadata: BSND storage does not match the pool");
+      if (compact_decode) {
+        feed_bsnd_compact(in, counts, tq, out);
+        return;
+      }
       if (variant_ == AttentionVariant::MLA)
         feed_mla_decode(in, counts, tq, type, out);
       else
@@ -237,6 +251,34 @@ private:
                     .set_name(in.kv_lengths->get_name()));
   }
 
+  void feed_bsnd_compact(const AttentionInputs &in,
+    const std::vector<int64_t> &counts, int64_t tq,
+    forch::TensorList &out) const {
+    map_.check_plan(counts, tq, PackType::Compact);
+    const auto           b         = map_.slots();
+    const auto           cols      = map_.table_columns();
+    const auto          &positions = map_.positions();
+    const auto           full_tbl  = map_.block_table(b);
+    std::vector<int64_t> lengths(tq, 1);
+    std::vector<int32_t> tbl(tq * cols, 0);
+    int64_t              row = 0;
+    for (int64_t sid = 0; sid < b; ++sid) {
+      if (counts[sid] == 0)
+        continue;
+      if (counts[sid] != 1)
+        throw forch::exception(
+          "attention metadata: compact decode requires at most 1 token/slot");
+      lengths[row] = positions[sid] + 1;
+      std::copy_n(
+        full_tbl.data() + sid * cols, cols, tbl.data() + row * cols);
+      ++row;
+    }
+    out.push_back(forch::op::load_from_vector(std::move(lengths), {tq})
+                    .set_name(in.decode_kv_lengths->get_name()));
+    out.push_back(forch::op::load_from_vector(std::move(tbl), {tq, cols})
+                    .set_name(in.slot_block_table->get_name()));
+  }
+
   // KV length bounds the whole chunk; a per-query mask also excludes future
   // tokens inside it. Padding queries keep one visible key.
   void feed_bsnd(const AttentionInputs &in, const std::vector<int64_t> &counts,
@@ -305,10 +347,10 @@ private:
     return mask;
   }
 
-  const SlotMap                     &map_;
-  AttentionVariant                   variant_;
-  std::string                        name_;
-  std::map<int64_t, AttentionInputs> groups_;
+  const SlotMap                                    &map_;
+  AttentionVariant                                  variant_;
+  std::string                                       name_;
+  std::map<std::pair<int64_t, bool>, AttentionInputs> groups_;
 };
 
 } // namespace cache

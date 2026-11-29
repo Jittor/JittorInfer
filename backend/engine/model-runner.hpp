@@ -65,6 +65,15 @@ struct StepOutput {
   std::vector<std::vector<int64_t>> indices;
 };
 
+/// Multi-token per-slot top-k output for speculative verify (M = K + 1 tokens).
+/// vals[sid] and indices[sid] hold M * top_k elements (empty for idle slots).
+struct VerifyStepOutput {
+  std::vector<std::vector<float>>   vals;
+  std::vector<std::vector<int64_t>> indices;
+  int64_t                           tokens_per_slot = 0;
+  int64_t                           top_k           = 0;
+};
+
 /// 准入结果。
 struct AdmitResult {
   /// 已经算好、可以跳过的前缀 token 数（**块对齐**；0 = 无可复用前缀）。
@@ -133,6 +142,56 @@ public:
   /// must restore new-request state before reuse.
   virtual StepOutput step(
     int graph_index, const std::vector<SlotStep> &slots) = 0;
+
+  /// Number of speculative draft tokens K per decode step (0 = disabled).
+  virtual int64_t num_speculative_tokens() const {
+    return 0;
+  }
+
+  /// Probe whether verify_steps (M = K + 1 tokens per active slot) fit in KV.
+  virtual bool can_run_verify(
+    const std::vector<SlotStep> &verify_steps) const {
+    (void)verify_steps;
+    return false;
+  }
+
+  /// Run speculative target verification (M = K + 1 tokens per active slot).
+  /// Commits M tokens to main KV; caller must follow with mtp_commit_and_draft
+  /// (and/or reset_slot for finished slots).
+  virtual VerifyStepOutput step_verify(
+    const std::vector<SlotStep> &verify_steps) {
+    (void)verify_steps;
+    throw std::logic_error("ModelRunner: step_verify not supported");
+  }
+
+  /// Run MTP extend on the just-prefilled chunks (reading device target hiddens
+  /// saved by the preceding step()), then run K-1 draft steps for slots where
+  /// prefill_done[sid] is true. `active_mask[sid]` is true for slots that were
+  /// prefilled and are still alive (not terminated on first token).
+  /// `next_tokens[sid]` is history[cursor] for unfinished chunks or sampled[sid]
+  /// for completed prompts. Returns K draft tokens per completed slot.
+  virtual std::vector<std::vector<int64_t>> mtp_draft_after_prefill(
+    const std::vector<SlotStep> &prefill_steps,
+    const std::vector<int64_t>  &next_tokens,
+    const std::vector<bool>     &active_mask,
+    const std::vector<bool>     &prefill_done) {
+    (void)prefill_steps;
+    (void)next_tokens;
+    (void)active_mask;
+    (void)prefill_done;
+    return {};
+  }
+
+  /// Commit accepted tokens for surviving slots after step_verify:
+  /// rewinds main KV, updates GDN snapshot offset, runs MTP extend + K-1 draft
+  /// steps, rewinds MTP KV, and returns K new draft tokens per surviving slot.
+  virtual std::vector<std::vector<int64_t>> mtp_commit_and_draft(
+    const std::vector<int64_t>              &start_positions,
+    const std::vector<std::vector<int64_t>> &accepted_tokens) {
+    (void)start_positions;
+    (void)accepted_tokens;
+    return {};
+  }
 
   /// KV storage capacity and live usage, reported to the frontend.
   virtual cache::KVCacheInfo kv_cache_info() const {
@@ -246,7 +305,10 @@ StepOutput read_topk(
       throw std::runtime_error("runner: output row outside graph");
     for (int64_t k = 0; k < top_k; ++k)
       if (!std::isfinite(vals[row * top_k + k]))
-        throw std::runtime_error("runner: nonfinite top-k logits");
+        throw std::runtime_error("runner: nonfinite top-k logits (sid="
+          + std::to_string(sid) + " row=" + std::to_string(row)
+          + " k=" + std::to_string(k) + " val="
+          + std::to_string(vals[row * top_k + k]) + ")");
     out.vals[sid].assign(vals + row * top_k, vals + (row + 1) * top_k);
     out.indices[sid].assign(ids + row * top_k, ids + (row + 1) * top_k);
   }

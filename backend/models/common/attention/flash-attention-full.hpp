@@ -61,7 +61,7 @@ inline forch::Tensor flash_attention_full_bsnd(const cache::AttentionInputs &in,
   float scale, bool paged) {
   using FIA = forch::op::FusedInferAttention;
   validate_flash_full(q, k, v, scale);
-  const auto b = in.slots;
+  const auto b = in.compact_decode ? in.tokens : in.slots;
   if (q.shape()[0] % b || (q.shape()[0] > b && !in.decode_mask))
     throw forch::exception(
       "flash full BSND requires equal slot packing and a chunk mask");
@@ -72,9 +72,10 @@ inline forch::Tensor flash_attention_full_bsnd(const cache::AttentionInputs &in,
   extra.atten_mask = in.decode_mask;
   extra.actual_seq_lengths_kv =
     required(in.decode_kv_lengths, "decode KV lengths");
-  // Paged pools are not slot-divisible; only contiguous storage has slot views.
+  // Paged pools and compact decode (which packs arbitrary active slots into
+  // rows 0..D-1) both index KV blocks via the per-row block table.
   forch::Tensor key = k, value = v;
-  if (paged) {
+  if (paged || in.compact_decode) {
     options.block_size = in.block_size;
     extra.block_table  = required(in.slot_block_table, "slot block table");
     key                = flash_paged_view(k, in.block_size);

@@ -23,6 +23,9 @@ struct EngineConfig {
     // fused MoE pipeline (gate + sparse dispatch); false = generic eager chain
     bool fuse_moe = false;
 
+    // Convert Block128 FP8 weights to native Ascend 950 MXFP8 on device load
+    bool use_mxfp8 = true;
+
     forch::GEBackend::GEBuildOptions::PrecisionMode ge_precision_mode =
       forch::GEBackend::GEBuildOptions::PrecisionMode::Origin;
 
@@ -32,6 +35,7 @@ struct EngineConfig {
       fuse_attention      = j.value("fuse_attention", false);
       fused_gdn_attention = j.value("fused_gdn_attention", true);
       fuse_moe            = j.value("fuse_moe", false);
+      use_mxfp8           = j.value("use_mxfp8", true);
 
       if (j.contains("ge_precision_mode")) {
         auto mode_str = j["ge_precision_mode"].get<std::string>();
@@ -111,6 +115,9 @@ struct EngineConfig {
   // -1 means all layers
   int64_t n_model_layers = -1;
 
+  // MTP (NEXTN) speculative decoding draft tokens per step (0 = disabled, 1..3).
+  int64_t num_speculative_tokens = 0;
+
   // Tensor-parallel group. JSON gives only the size; bin/ fills in the rank
   // after checking it against the launched MPI world.
   forch::ProcessGroup tp;
@@ -143,8 +150,12 @@ struct EngineConfig {
       throw std::invalid_argument(
         "EngineConfig: max_num_request 必须为正且 max_num_batched_tokens 必须 "
         ">= max_num_request");
-    n_model_layers = j.value("n_model_layers", -1);
-    tp             = forch::ProcessGroup(0, j.value("tensor_parallel_size", 1));
+    n_model_layers         = j.value("n_model_layers", -1);
+    num_speculative_tokens = j.value("num_speculative_tokens", int64_t{0});
+    if (num_speculative_tokens < 0 || num_speculative_tokens > 3)
+      throw std::invalid_argument(
+        "EngineConfig: num_speculative_tokens must be in [0, 3]");
+    tp = forch::ProcessGroup(0, j.value("tensor_parallel_size", 1));
   }
 };
 

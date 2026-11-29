@@ -22,14 +22,19 @@ public:
         top_k_(top_k) {}
 
   forch::op::TopKOutputs forward(const forch::Tensor &hidden) const {
+    return forward_topk(hidden, top_k_);
+  }
+
+  forch::op::TopKOutputs forward_topk(
+    const forch::Tensor &hidden, int64_t k) const {
     using namespace forch;
     auto logits = ColumnParallelLinear::forward(hidden);
     if (group().world_size() == 1)
-      return op::topk(top_k_, -1, true)(logits);
+      return op::topk(k, -1, true)(logits);
 
     const auto world   = group().world_size();
     const auto rows    = logits.shape()[0];
-    const auto local_k = std::min(top_k_, local_out_features());
+    const auto local_k = std::min(k, local_out_features());
     auto local = op::topk(local_k, -1, true)(logits | op::cast(DType::FP32));
     auto ids   = op::add(local.indices | op::cast(DType::INT64),
         op::load_from_vector(
@@ -41,7 +46,7 @@ public:
         | op::permute({1, 0, 2}) | op::reshape({rows, width});
     };
     auto candidates = rows_first(ids);
-    auto result     = op::topk(top_k_, -1, true)(rows_first(local.values));
+    auto result     = op::topk(k, -1, true)(rows_first(local.values));
     // TopK indices address candidate columns, not vocabulary IDs. Flatten
     // with a row offset so each token selects its own gathered candidates.
     std::vector<int64_t> offsets(rows);
@@ -49,10 +54,10 @@ public:
       offsets[row] = row * width;
     auto positions = op::add(result.indices | op::cast(DType::INT64),
                        op::load_from_vector(std::move(offsets), {rows, 1}))
-      | op::reshape({rows * top_k_});
+      | op::reshape({rows * k});
     auto global_ids =
       op::index_select(0)(candidates | op::reshape({rows * width}), positions)
-      | op::reshape({rows, top_k_});
+      | op::reshape({rows, k});
     return {result.values, global_ids};
   }
 

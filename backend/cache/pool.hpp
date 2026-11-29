@@ -79,11 +79,18 @@ public:
 
   /// Overwrite every row in order (recurrent state already in slot order).
   forch::Tensor overwrite(const forch::Tensor &updates) {
-    std::vector<int64_t> iota(static_cast<size_t>(rows_));
-    for (int64_t i = 0; i < rows_; ++i)
+    return overwrite_prefix(updates, rows_);
+  }
+
+  /// Overwrite the first `count` rows [0, count) in order.
+  forch::Tensor overwrite_prefix(const forch::Tensor &updates, int64_t count) {
+    if (count <= 0 || count > rows_)
+      throw forch::exception("Pool: invalid overwrite_prefix count");
+    std::vector<int64_t> iota(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i)
       iota[i] = i;
-    return scatter(forch::op::load_from_vector(std::move(iota), {rows_}),
-      updates | forch::op::reshape({rows_, width_}));
+    return scatter(forch::op::load_from_vector(std::move(iota), {count}),
+      updates | forch::op::reshape({count, width_}));
   }
 
   /// Zero the row selected by INT64 [1] on device. load_from_buffer does not

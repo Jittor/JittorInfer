@@ -46,7 +46,8 @@ struct Qwen35Config : public ModelConfig {
   bool              tie_word_embeddings;   // 多模态壳在外层
   std::vector<bool> layer_is_full_attention;
 
-  bool    is_moe      = false;
+  bool    is_moe                = false;
+  int64_t mtp_num_hidden_layers = 0;
   int64_t num_experts = 0, num_experts_per_tok = 0;
   int64_t moe_intermediate_size = 0, shared_expert_intermediate_size = 0;
   std::vector<int64_t> mlp_only_layers;
@@ -114,7 +115,8 @@ private:
       || (!mlp_only_layers.empty() && !text.contains("intermediate_size")))
       throw std::invalid_argument(
         "Qwen3.5: dense layers require intermediate_size");
-    num_hidden_layers = text["num_hidden_layers"].get<int64_t>();
+    num_hidden_layers     = text["num_hidden_layers"].get<int64_t>();
+    mtp_num_hidden_layers = text.value("mtp_num_hidden_layers", int64_t{0});
     for (auto idx : mlp_only_layers)
       if (idx < 0 || idx >= num_hidden_layers)
         throw std::invalid_argument(
