@@ -19,17 +19,20 @@ public:
     return *_tensor;
   }
 
-  void load(Loader *loader, const std::string &prefix) override {
-    auto tensor = loader->load(prefix);
+  void set(Tensor tensor, const std::string &name = "") {
     if (tensor.shape() != _shape) {
       throw exception(
-        std::string("Parameter load shape mismatch for ") + prefix);
+        std::string("Parameter load shape mismatch for ") + name);
     }
     if (tensor.dtype() != _dtype) {
       throw exception(
-        std::string("Parameter load dtype mismatch for ") + prefix);
+        std::string("Parameter load dtype mismatch for ") + name);
     }
     _tensor = std::move(tensor);
+  }
+
+  void load(Loader *loader, const std::string &prefix) override {
+    set(loader->load(prefix), prefix);
   }
 
 private:

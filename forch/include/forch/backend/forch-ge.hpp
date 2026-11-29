@@ -99,6 +99,13 @@ struct GEBackend : public Backend {
 
   Tensor move_to_device(const Tensor &tensor) const override;
 
+  /// Convert a Block128 FP8 weight ([N, K] FP8_E4M3) + scale_inv ([N/128, K/128]
+  /// BF16/FP32/FP16) into Ascend 950 native MXFP8 ([N, K] FP8_E4M3 + [N, K/64, 2]
+  /// FP8_E8M0) directly into NPU HBM with zero persistent Host RAM, returning
+  /// lightweight DeviceConstRef tensor handles.
+  std::pair<Tensor, Tensor> upload_mxfp8_from_block128(
+    const Tensor &w_b128, const Tensor &s_b128);
+
   Impl       *impl();
   const Impl *impl() const;
 };

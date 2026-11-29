@@ -1,0 +1,40 @@
+[
+  {
+    "op": "GdnDecodeFused950",
+    "input_desc": [
+      { "name": "mixed_qkv", "param_type": "required", "format": ["ND"], "type": ["bf16"] },
+      { "name": "ba", "param_type": "required", "format": ["ND"], "type": ["bf16"] },
+      { "name": "neg_exp_a", "param_type": "required", "format": ["ND"], "type": ["float"] },
+      { "name": "dt_bias", "param_type": "required", "format": ["ND"], "type": ["float"] },
+      { "name": "state", "param_type": "required", "format": ["ND"], "type": ["bf16"] },
+      { "name": "actual_seq_lengths", "param_type": "required", "format": ["ND"], "type": ["int32"] },
+      { "name": "ssm_state_indices", "param_type": "required", "format": ["ND"], "type": ["int32"] }
+    ],
+    "output_desc": [
+      { "name": "out", "param_type": "required", "format": ["ND"], "type": ["bf16"] }
+    ],
+    "attr": [
+      { "name": "scale", "param_type": "required", "type": "float" },
+      { "name": "nk", "param_type": "required", "type": "int" },
+      { "name": "nv", "param_type": "required", "type": "int" },
+      { "name": "head_dim", "param_type": "required", "type": "int" },
+      { "name": "eps", "param_type": "optional", "type": "float", "default_value": 1e-6 }
+    ]
+  },
+  {
+    "op": "RmsNormGatedBlockQuant950",
+    "input_desc": [
+      { "name": "x", "param_type": "required", "format": ["ND"], "type": ["bf16"] },
+      { "name": "z", "param_type": "required", "format": ["ND"], "type": ["bf16"] },
+      { "name": "weight", "param_type": "required", "format": ["ND"], "type": ["bf16"] }
+    ],
+    "output_desc": [
+      { "name": "y", "param_type": "required", "format": ["ND"], "type": ["uint8"] },
+      { "name": "scale", "param_type": "required", "format": ["ND"], "type": ["float"] }
+    ],
+    "attr": [
+      { "name": "eps", "param_type": "optional", "type": "float", "default_value": 1e-6 },
+      { "name": "dst_type_max", "param_type": "optional", "type": "float", "default_value": 448.0 }
+    ]
+  }
+]

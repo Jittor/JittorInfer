@@ -51,7 +51,7 @@ __attribute__((constructor)) void register_fused_collective_matmul_ops() {
         hccl_group_name(op->group.group_id()).c_str(),
         hccl_reduce_op(op->reduce_op), kTransA, op->transpose_b, kCommTurn,
         /*antiquant_group_size=*/0, /*group_size=*/0, y_dtype,
-        /*comm_quant_mode=*/0);
+        /*comm_quant_mode=*/0, /*comm_mode=*/"ai_cpu");
     });
 
   GEOpRegistry::register_op<forch::op::FusedMatmulAllReduceAddRmsNorm>(

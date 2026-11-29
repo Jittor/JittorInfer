@@ -1,0 +1,67 @@
+{
+    "version": 1,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 16,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "default",
+            "displayName": "Default Config",
+            "description": "Default Ascend 950 OPP build using Unix Makefiles generator",
+            "generator": "Unix Makefiles",
+            "binaryDir": "${sourceDir}/../../../build/kernels/ascend950/ascendc",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": {
+                    "type": "STRING",
+                    "value": "Release"
+                },
+                "ENABLE_SOURCE_PACKAGE": {
+                    "type": "BOOL",
+                    "value": "True"
+                },
+                "ENABLE_BINARY_PACKAGE": {
+                    "type": "BOOL",
+                    "value": "True"
+                },
+                "ASCEND_COMPUTE_UNIT": {
+                    "type": "STRING",
+                    "value": "ascend950"
+                },
+                "ENABLE_TEST": {
+                    "type": "BOOL",
+                    "value": "False"
+                },
+                "vendor_name": {
+                    "type": "STRING",
+                    "value": "jittor950"
+                },
+                "ASCEND_CANN_PACKAGE_PATH": {
+                    "type": "PATH",
+                    "value": "$env{ASCEND_HOME_PATH}"
+                },
+                "ASCEND_PYTHON_EXECUTABLE": {
+                    "type": "STRING",
+                    "value": "python3"
+                },
+                "CMAKE_INSTALL_PREFIX": {
+                    "type": "PATH",
+                    "value": "${sourceDir}/../../../build/kernels/ascend950/ascendc"
+                },
+                "ENABLE_CROSS_COMPILE": {
+                    "type": "BOOL",
+                    "value": "False"
+                },
+                "CMAKE_CROSS_COMPILE_PREFIX": {
+                    "type": "STRING",
+                    "value": ""
+                },
+                "ASCEND_PACK_SHARED_LIBRARY": {
+                    "type": "BOOL",
+                    "value": "False"
+                }
+            }
+        }
+    ]
+}

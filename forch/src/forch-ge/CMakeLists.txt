@@ -93,3 +93,33 @@ target_link_libraries(forch-ge INTERFACE
 target_include_directories(forch-ge INTERFACE
   $<INSTALL_INTERFACE:include>
 )
+
+# =============================================================================
+# 4. Custom NPU device kernels (forch/kernels/<arch>/ascendc)
+# =============================================================================
+
+set(FORCH_KERNEL_ARCH "ascend950" CACHE STRING
+  "Target NPU architecture directory under forch/kernels/ for custom OPP builds")
+set(FORCH_KERNEL_SCRIPT "${FORCH_ROOT_DIR}/script/build-kernels.sh")
+
+if(EXISTS "${FORCH_ROOT_DIR}/kernels/${FORCH_KERNEL_ARCH}/ascendc/build.sh")
+  add_custom_target(forch-kernels
+    COMMAND bash "${FORCH_KERNEL_SCRIPT}"
+      --arch "${FORCH_KERNEL_ARCH}"
+      --build-dir "${CMAKE_BINARY_DIR}"
+    WORKING_DIRECTORY "${FORCH_ROOT_DIR}"
+    COMMENT "Building custom ${FORCH_KERNEL_ARCH} OPP kernels into ${CMAKE_BINARY_DIR}/kernels/${FORCH_KERNEL_ARCH}/ascendc"
+    USES_TERMINAL
+  )
+
+  add_custom_target(forch-kernels-install
+    COMMAND bash "${FORCH_KERNEL_SCRIPT}"
+      --arch "${FORCH_KERNEL_ARCH}"
+      --build-dir "${CMAKE_BINARY_DIR}"
+      --install
+      --clean-cache
+    WORKING_DIRECTORY "${FORCH_ROOT_DIR}"
+    COMMENT "Building, installing, and purging GE cache for custom ${FORCH_KERNEL_ARCH} OPP kernels"
+    USES_TERMINAL
+  )
+endif()

@@ -14,7 +14,19 @@ std::shared_ptr<spdlog::logger> logger();
 using Shape  = std::vector<int64_t>;
 using Buffer = uint8_t *;
 
-enum class DType { FP64, FP32, FP16, BF16, INT32, INT64, INT8, BOOL };
+enum class DType {
+  FP64,
+  FP32,
+  FP16,
+  BF16,
+  FP8_E4M3,
+  FP8_E5M2,
+  FP8_E8M0,
+  INT32,
+  INT64,
+  INT8,
+  BOOL
+};
 template <class T>
 constexpr DType to_dtype() {
   if constexpr (std::is_same_v<T, double>) {

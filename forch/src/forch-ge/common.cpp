@@ -14,9 +14,12 @@ const auto c_dtype_mapping = [] {
   std::array<CDtypeDesc, magic_enum::enum_count<DType>()> mapping{};
   mapping[static_cast<size_t>(DType::FP64)]  = {C_DT_DOUBLE, 8};
   mapping[static_cast<size_t>(DType::FP32)]  = {C_DT_FLOAT, 4};
-  mapping[static_cast<size_t>(DType::FP16)]  = {C_DT_FLOAT16, 2};
-  mapping[static_cast<size_t>(DType::BF16)]  = {C_DT_BF16, 2};
-  mapping[static_cast<size_t>(DType::INT32)] = {C_DT_INT32, 4};
+  mapping[static_cast<size_t>(DType::FP16)]     = {C_DT_FLOAT16, 2};
+  mapping[static_cast<size_t>(DType::BF16)]     = {C_DT_BF16, 2};
+  mapping[static_cast<size_t>(DType::FP8_E4M3)] = {C_DT_FLOAT8_E4M3FN, 1};
+  mapping[static_cast<size_t>(DType::FP8_E5M2)] = {C_DT_FLOAT8_E5M2, 1};
+  mapping[static_cast<size_t>(DType::FP8_E8M0)] = {C_DT_FLOAT8_E8M0, 1};
+  mapping[static_cast<size_t>(DType::INT32)]    = {C_DT_INT32, 4};
   mapping[static_cast<size_t>(DType::INT64)] = {C_DT_INT64, 8};
   mapping[static_cast<size_t>(DType::INT8)]  = {C_DT_INT8, 1};
   mapping[static_cast<size_t>(DType::BOOL)]  = {C_DT_BOOL, 1};

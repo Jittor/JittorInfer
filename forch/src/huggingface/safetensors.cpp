@@ -3,6 +3,7 @@
 #include "forch/forch.hpp"
 #include "forch/ops/const.hpp"
 
+#include <fcntl.h>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <sys/mman.h>
@@ -25,6 +26,10 @@ DType parse_dtype(const std::string &dtype_str) {
     return DType::FP16;
   } else if (dtype_str == "BF16") {
     return DType::BF16;
+  } else if (dtype_str == "F8_E4M3" || dtype_str == "FP8_E4M3") {
+    return DType::FP8_E4M3;
+  } else if (dtype_str == "F8_E5M2" || dtype_str == "FP8_E5M2") {
+    return DType::FP8_E5M2;
   } else if (dtype_str == "I8" || dtype_str == "INT8") {
     return DType::INT8;
   } else if (dtype_str == "I32" || dtype_str == "INT32") {
@@ -134,6 +139,14 @@ Tensor Safetensors::load(const std::string &name) {
   auto   tensor_info = impl->meta.tensors.at(name);
   Buffer data_ptr    = impl->file.data_tensor + tensor_info.start;
   return op::load_from_buffer(data_ptr, tensor_info.shape, tensor_info.dtype);
+}
+
+void Safetensors::drop_page_cache() const {
+  if (impl && impl->file.data_raw && impl->file.sb.st_size > 0) {
+    (void)madvise(impl->file.data_raw, impl->file.sb.st_size, MADV_DONTNEED);
+    (void)posix_fadvise(
+      impl->file.fd, 0, impl->file.sb.st_size, POSIX_FADV_DONTNEED);
+  }
 }
 
 } // namespace forch::huggingface
