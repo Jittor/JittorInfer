@@ -49,7 +49,7 @@ using vLLM's engine-core protocol; this explains the `vllm-compat` naming.
 | Path | Role |
 | --- | --- |
 | `backend/` | C++ inference engine, the main code owned by this repository |
-| `forch/` | Submodule: C++20 tensor/graph library targeting Ascend GE |
+| `forch/` | Submodule: C++20 tensor/graph library, Ascend GE bindings, and custom NPU kernels (`forch/kernels/`) |
 | `rust-frontend/` | Submodule: Rust HTTP frontend forked from vLLM |
 | `third_party/libzmq` | Submodule: ZeroMQ |
 | `script/` | Build, run, benchmark and regression-config scripts |
@@ -75,6 +75,7 @@ subdirectories, not a single-component override. Details: [build guide](docs/bui
 | Task | Entry point |
 | --- | --- |
 | Server | `bash script/run-server.sh <config.json>`; [configuration](docs/configuration.md) and [Docker](docs/docker.md) |
+| Custom kernels | `cmake --build build/forch --target forch-kernels-install` (see [forch/kernels/README.md](forch/kernels/README.md)) |
 | Host tests | Enable `BUILD_TESTING=ON`, then `ctest --test-dir build/backend --output-on-failure` |
 | NPU verification | [Testing guide](docs/testing.md): attention oracles, GDN lifecycle, full-checkpoint serving and preemption |
 | Model debugging | `test_model_forward` drives a runner directly, without HTTP/ZMQ |
@@ -193,7 +194,10 @@ implementation, not by historical agent notes.
 Before working inside a submodule, read its instructions:
 
 - `forch/CLAUDE.md` (or its `AGENTS.md` target): PIMPL facades, the CANN ABI shim,
-  operator registry, weak-symbol link ordering, and operator development.
+  operator registry, weak-symbol link ordering, operator development, and custom
+  NPU device kernels (`forch/kernels/<arch>/<frontend>/`, built via
+  `forch-kernels` / `forch-kernels-install`; do not add top-level `custom_ops_*`
+  or `kernels/` directories at the parent repository root).
 - `rust-frontend/AGENTS.md`: Rust error handling, parser style, and snapshot tests.
 
 Submodules are separate repositories with separate remotes. Do not update their

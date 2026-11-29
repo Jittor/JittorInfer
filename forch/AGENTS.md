@@ -44,6 +44,13 @@ the CANN toolkit and `ASCEND_HOME_PATH`; GE execution also needs an allocated NP
   `cmake --build build -j8` (adjust parallelism to the allocated CPU budget).
   If generated `es_all` sources unexpectedly rebuild serially, inspect the build
   first; only clean the affected generated build directory with user approval.
+- **Custom NPU kernels** — `cmake --build <build-dir> --target forch-kernels`
+  builds custom OPP device kernels under `kernels/<arch>/ascendc/` out-of-tree
+  into `<build-dir>/kernels/<arch>/ascendc/` (default `FORCH_KERNEL_ARCH=ascend950`).
+  Use `--target forch-kernels-install` (or
+  `bash script/build-kernels.sh --build-dir <build-dir> --arch ascend950 --install --clean-cache`)
+  to build, install the custom OPP `.run` package into CANN, and purge GE's
+  compiled kernel cache. See [kernels/README.md](kernels/README.md).
 - **Format** — `bash script/format.sh` runs the unversioned `clang-format` from
   `PATH` over `example/`, `include/`, and `src/`. Neither the script nor CI pins
   version 18. Run it for C/C++ changes before pushing: CI formats and pushes an
@@ -195,6 +202,36 @@ and `move_to_device` cover GE initialization and graph execution with device inp
   so the promise and its enforcement sit together rather than in the graph
   builder.
 
+### Custom device kernels
+
+All custom hardware-optimized NPU kernels belong inside `forch/kernels/`,
+organized by target architecture and kernel frontend (`kernels/<arch>/<frontend>/`,
+e.g. `kernels/ascend950/ascendc/` containing `op_host/`, `op_kernel/`,
+`framework/`, and `spec/`). Keep custom kernels out of `src/` (so
+`script/format.sh` does not reformat Ascend C kernel macros) and never leave
+build outputs (`build_out/`, `kernel_meta/`, `.run` packages) inside `kernels/`.
+
+Integrating a custom OPP kernel spans four places inside `forch/`:
+1. **Kernel package**: `kernels/<arch>/ascendc/{op_host,op_kernel,spec}/` and
+   the operator catalog in [kernels/README.md](kernels/README.md).
+2. **Public op API**: `include/forch/ops/` (e.g. `custom_ops_950.hpp`), keeping
+   headers backend-agnostic.
+3. **GE shim & emitter**: C ABI node creator in `src/forch-ge/shim/ge_session_shim.{h,cpp}`
+   and registry binding in `src/forch-ge/ops/` (e.g. `custom_ops_950.cpp`,
+   listed in `src/forch-ge/ops/CMakeLists.txt`).
+4. **NPU unit test**: `src/forch-ge/tests/` (e.g. `custom_ops_950.cpp`, `mxfp8.cpp`).
+
+Key Ascend 950 (`dav-c310`) invariants:
+- **Mandatory GE cache purge**: GE caches compiled `.o` binaries for custom OPP
+  ops under `$HOME/atc_data/kernel_cache/<soc>/te_<opname_lower>_*`. After any
+  kernel edit, always reinstall and purge the matching cache entries
+  (`forch-kernels-install` / `--clean-cache`); otherwise GE silently executes
+  the stale binary.
+- **FP8 E4M3FN saturation**: `CTRL SPR bit 60` (`FLOAT_OVERFLOW_MODE_CTRL`)
+  defaults to INF/NaN mode on `dav-c310`, emitting `0x7F` (NaN) on `|x| > 448`
+  even with `SatMode::SAT`. Call `SetCtrlSpr<60, 60>(0)` in kernel `Init()`
+  before FP8 casts.
+
 ### Collectives
 
 Collectives are backend-agnostic in [include/forch/ops/collective.hpp](include/forch/ops/collective.hpp)
@@ -285,6 +322,7 @@ format and capitalization. Inside the shim, report failures with `set_error`
 (or `set_ge_error` for GE status codes) and the existing failure return values.
 
 - `include/` — public headers; backend-agnostic only. Inline functions are okay if they don't pull in backend types.
+- `kernels/` — custom NPU device kernel packages (`kernels/<arch>/<frontend>/`), built out-of-tree into `<build-dir>/kernels/` via `forch-kernels` / `script/build-kernels.sh`.
 - `src/{backend-name}/` — backend implementation; one dynamic library per backend.
 - `src/{backend-name}/tests/` — backend tests (mostly AI-generated).
 - `example/` — usage examples, mostly AI-generated. The maintainer's stance: if AI can't produce a working example, the API design is wrong.
