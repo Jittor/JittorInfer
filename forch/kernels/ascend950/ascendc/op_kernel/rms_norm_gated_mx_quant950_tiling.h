@@ -4,6 +4,7 @@
 
 struct RmsNormGatedMxQuant950TilingData {
   uint32_t total_rows; // total 128-element heads = T * Nv
+  uint32_t tile_h;     // heads per tile (multiple of 8, <= 48)
   uint32_t block_dim;
   float    eps;
 };

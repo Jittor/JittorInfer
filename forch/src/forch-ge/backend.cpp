@@ -270,6 +270,11 @@ std::pair<Tensor, Tensor> GEBackend::upload_mxfp8_from_block128(
   return impl()->upload_mxfp8_from_block128(w_b128, s_b128);
 }
 
+std::pair<Tensor, Tensor> GEBackend::upload_mxfp8_from_bf16(
+  const Tensor &w_bf16) {
+  return impl()->upload_mxfp8_from_bf16(w_bf16);
+}
+
 namespace {
 
 const float *fp8_e4m3fn_lut() {
@@ -506,6 +511,142 @@ std::pair<Tensor, Tensor> GEBackend::Impl::upload_mxfp8_from_block128(
   };
   upload(wk, w_mx, ws, DType::FP8_E4M3);
   upload(sk, s_mx, ss, DType::FP8_E8M0);
+
+  return {op::make_device_const_ref(wk, ws, DType::FP8_E4M3),
+    op::make_device_const_ref(sk, ss, DType::FP8_E8M0)};
+}
+
+std::pair<Tensor, Tensor> GEBackend::Impl::upload_mxfp8_from_bf16(
+  const Tensor &w_bf16) {
+  const auto *wc = dynamic_cast<const op::Const *>(w_bf16.get_op());
+  if (!wc || wc->dtype() != DType::BF16 || wc->shape().size() != 2) {
+    throw exception("upload_mxfp8_from_bf16: expects 2D BF16 Const weight");
+  }
+  const int64_t N = wc->shape()[0];
+  const int64_t K = wc->shape()[1];
+  if (K <= 0 || K % 64 != 0 || N <= 0) {
+    throw exception("upload_mxfp8_from_bf16: K must be positive multiple of 64");
+  }
+  const int64_t num_g = K / 32;
+  const auto    wsegs = flatten_const_rows(wc);
+
+  const size_t total_w_bytes = static_cast<size_t>(N) * static_cast<size_t>(K);
+  const size_t total_s_bytes =
+    static_cast<size_t>(N) * static_cast<size_t>(num_g);
+  auto wdmem = std::make_shared<Device::Buffer>(device.allocate(total_w_bytes));
+  auto sdmem = std::make_shared<Device::Buffer>(device.allocate(total_s_bytes));
+
+  // Quantize in bounded row chunks (~40 MiB host scratch) so huge weights like
+  // lm_head (248320x5120) never spike host RAM on 31 GiB hosts.
+  constexpr int64_t kChunkRows = 8192;
+  const int64_t     buf_rows   = std::min(N, kChunkRows);
+  std::vector<uint8_t> w_chunk(
+    static_cast<size_t>(buf_rows) * static_cast<size_t>(K));
+  std::vector<uint8_t> s_chunk(
+    static_cast<size_t>(buf_rows) * static_cast<size_t>(num_g));
+
+  const unsigned nthreads =
+    std::max(1U, std::min(12U, std::thread::hardware_concurrency()));
+
+  for (int64_t base = 0; base < N; base += kChunkRows) {
+    const int64_t cur_rows = std::min(kChunkRows, N - base);
+    auto          worker   = [&](int64_t local0, int64_t local1) {
+      float vals[32];
+      for (int64_t lr = local0; lr < local1; ++lr) {
+        const int64_t  n     = base + lr;
+        const uint8_t *w_row = nullptr;
+        for (const auto &seg : wsegs) {
+          if (n >= seg.row_begin && n < seg.row_end) {
+            w_row = seg.ptr + (n - seg.row_begin) * seg.row_stride_bytes;
+            break;
+          }
+        }
+        const auto *bf_row = reinterpret_cast<const uint16_t *>(w_row);
+        uint8_t    *wdst =
+          w_chunk.data() + static_cast<size_t>(lr) * static_cast<size_t>(K);
+        uint8_t *sdst =
+          s_chunk.data() + static_cast<size_t>(lr) * static_cast<size_t>(num_g);
+        for (int64_t g = 0; g < num_g; ++g) {
+          const uint16_t *src  = bf_row + g * 32;
+          float           amax = 0.0F;
+          for (int j = 0; j < 32; ++j) {
+            const uint32_t u = static_cast<uint32_t>(src[j]) << 16U;
+            float          v = 0.0F;
+            std::memcpy(&v, &u, sizeof(v));
+            vals[j]       = v;
+            const float a = std::fabs(v);
+            if (a > amax) {
+              amax = a;
+            }
+          }
+          if (amax == 0.0F) {
+            sdst[g] = 0;
+            std::memset(wdst + g * 32, 0, 32);
+          } else {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &amax, sizeof(bits));
+            int e8 = static_cast<int>((bits >> 23U) & 0xFFU) - 8;
+            if (e8 < 0)
+              e8 = 0;
+            if (e8 > 254)
+              e8 = 254;
+            sdst[g]           = static_cast<uint8_t>(e8);
+            const float inv_s = std::ldexp(1.0F, 127 - e8);
+            uint8_t    *dst   = wdst + g * 32;
+            for (int j = 0; j < 32; ++j) {
+              dst[j] = f32_to_fp8_e4m3fn(vals[j] * inv_s);
+            }
+          }
+        }
+      }
+    };
+
+    if (nthreads <= 1 || cur_rows < 256) {
+      worker(0, cur_rows);
+    } else {
+      std::vector<std::thread> pool;
+      pool.reserve(nthreads);
+      const int64_t stride = (cur_rows + nthreads - 1) / nthreads;
+      for (unsigned t = 0; t < nthreads; ++t) {
+        const int64_t r0 = static_cast<int64_t>(t) * stride;
+        const int64_t r1 = std::min(cur_rows, r0 + stride);
+        if (r0 < r1) {
+          pool.emplace_back(worker, r0, r1);
+        }
+      }
+      for (auto &th : pool) {
+        th.join();
+      }
+    }
+
+    const size_t w_off = static_cast<size_t>(base) * static_cast<size_t>(K);
+    const size_t s_off =
+      static_cast<size_t>(base) * static_cast<size_t>(num_g);
+    const size_t w_len = static_cast<size_t>(cur_rows) * static_cast<size_t>(K);
+    const size_t s_len =
+      static_cast<size_t>(cur_rows) * static_cast<size_t>(num_g);
+    device.host_to_device(
+      static_cast<uint8_t *>(wdmem->data()) + w_off, w_chunk.data(), w_len);
+    device.host_to_device(
+      static_cast<uint8_t *>(sdmem->data()) + s_off, s_chunk.data(), s_len);
+  }
+
+  const uint64_t    id = mxfp8_id_++;
+  const std::string wk = "mxfp8_w_" + std::to_string(id);
+  const std::string sk = "mxfp8_s_" + std::to_string(id);
+  const Shape       ws{N, K};
+  const Shape       ss{N, K / 64, 2};
+
+  auto reg = [&](const std::string &key, std::shared_ptr<Device::Buffer> dmem,
+               const Shape &sh, DType dt) {
+    auto rt = make_rt_tensor_from_device_ptr(
+      dmem->data(), sh, detail::CDtypeDesc(dt));
+    Tensor t({}, std::make_unique<op::GERuntime>(std::move(rt), std::move(dmem)));
+    t.set_name(key);
+    device_const_cache.emplace(key, std::move(t));
+  };
+  reg(wk, std::move(wdmem), ws, DType::FP8_E4M3);
+  reg(sk, std::move(sdmem), ss, DType::FP8_E8M0);
 
   return {op::make_device_const_ref(wk, ws, DType::FP8_E4M3),
     op::make_device_const_ref(sk, ss, DType::FP8_E8M0)};

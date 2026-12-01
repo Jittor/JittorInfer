@@ -159,6 +159,22 @@ public:
     is_mxfp8_      = true;
   }
 
+  template <typename BackendT> void convert_bf16_to_mxfp8(BackendT &backend) {
+    if (is_mxfp8_)
+      return;
+    if (is_fp8_) {
+      convert_to_mxfp8(backend);
+      return;
+    }
+    if (weight->get().dtype() != DType::BF16 || in_features % 64 != 0)
+      return;
+    auto [w_mx, s_mx] = backend.upload_mxfp8_from_bf16(weight->get());
+    fp8_weight_       = std::move(w_mx);
+    fp8_scale_inv_    = std::move(s_mx);
+    is_fp8_           = true;
+    is_mxfp8_         = true;
+  }
+
   void release_fp8_host_weights() {
     fp8_weight_.reset();
     fp8_scale_inv_.reset();

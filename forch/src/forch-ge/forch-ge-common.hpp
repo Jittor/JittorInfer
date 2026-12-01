@@ -102,6 +102,7 @@ public:
   Tensor move_to_device(const Tensor &tensor) const override;
   std::pair<Tensor, Tensor> upload_mxfp8_from_block128(
     const Tensor &w_b128, const Tensor &s_b128);
+  std::pair<Tensor, Tensor> upload_mxfp8_from_bf16(const Tensor &w_bf16);
 
 private:
   AscendDevice                  device;

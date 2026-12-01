@@ -21,14 +21,43 @@ public:
       : ColumnParallelLinear(hidden, vocab, group, false, dtype),
         top_k_(top_k) {}
 
+  template <typename BackendT> void init_mxfp8_draft(BackendT &backend) {
+    if (draft_mx_w_.has_value() || is_fp8() || local_in_features() % 64 != 0)
+      return;
+    if (weight().dtype() != forch::DType::BF16)
+      return;
+    auto [w_mx, s_mx] = backend.upload_mxfp8_from_bf16(weight());
+    draft_mx_w_       = std::move(w_mx);
+    draft_mx_s_       = std::move(s_mx);
+  }
+
   forch::op::TopKOutputs forward(const forch::Tensor &hidden) const {
     return forward_topk(hidden, top_k_);
   }
 
+  /// Draft-only projection for speculative MTP heads: uses an MXFP8 copy of
+  /// lm_head when initialized (halving 2.54 GB BF16 HBM traffic while keeping
+  /// the main model's verification lm_head in exact BF16).
+  forch::op::TopKOutputs forward_topk_draft(
+    const forch::Tensor &hidden, int64_t k) const {
+    if (!draft_mx_w_ || !draft_mx_s_ || hidden.dtype() != forch::DType::BF16)
+      return forward_topk(hidden, k);
+    auto qx     = forch::nn::fp8_quantize_input_mx(hidden);
+    auto logits = forch::nn::fp8_matmul_prequant(
+      qx, *draft_mx_w_, *draft_mx_s_, nullptr);
+    return reduce_topk(logits, k);
+  }
+
   forch::op::TopKOutputs forward_topk(
     const forch::Tensor &hidden, int64_t k) const {
-    using namespace forch;
     auto logits = ColumnParallelLinear::forward(hidden);
+    return reduce_topk(logits, k);
+  }
+
+private:
+  forch::op::TopKOutputs reduce_topk(
+    const forch::Tensor &logits, int64_t k) const {
+    using namespace forch;
     if (group().world_size() == 1)
       return op::topk(k, -1, true)(logits);
 
@@ -61,8 +90,9 @@ public:
     return {result.values, global_ids};
   }
 
-private:
-  int64_t top_k_;
+  int64_t                      top_k_;
+  std::optional<forch::Tensor> draft_mx_w_;
+  std::optional<forch::Tensor> draft_mx_s_;
 };
 
 } // namespace finer::models

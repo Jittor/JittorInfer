@@ -16,7 +16,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context) {
   const uint32_t C       = static_cast<uint32_t>(s.GetDim(2));
   const uint32_t b_slots = static_cast<uint32_t>(*attrs->GetAttrPointer<int64_t>(0));
 
-  constexpr uint32_t kTileC = 256U;
+  constexpr uint32_t kTileC = 512U;
   const uint32_t     nTiles = D * ((C + kTileC - 1U) / kTileC);
   const uint32_t     bdim   = std::max<uint32_t>(1U, std::min<uint32_t>(nTiles, 56U));
 

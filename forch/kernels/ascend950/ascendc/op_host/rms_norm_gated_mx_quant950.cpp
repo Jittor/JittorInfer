@@ -18,10 +18,20 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context) {
   for (size_t i = 0; i < s.GetDimNum(); ++i)
     total_elems *= s.GetDim(i);
   const uint32_t total_rows = static_cast<uint32_t>(total_elems / 128);
-  const uint32_t tiles16    = (total_rows + 15U) / 16U;
-  const uint32_t bdim = std::max<uint32_t>(1U, std::min<uint32_t>(tiles16, 56U));
+  uint32_t       tile_h     = 48U;
+  if (total_rows <= 512U) {
+    tile_h = 8U;
+  } else if (total_rows <= 2048U) {
+    tile_h = 16U;
+  } else if (total_rows <= 8192U) {
+    tile_h = 32U;
+  }
+  const uint32_t total_tiles = (total_rows + tile_h - 1U) / tile_h;
+  const uint32_t bdim =
+    std::max<uint32_t>(1U, std::min<uint32_t>(total_tiles, 56U));
 
   tiling->total_rows = total_rows;
+  tiling->tile_h     = tile_h;
   tiling->block_dim  = bdim;
   tiling->eps        = eps;
 

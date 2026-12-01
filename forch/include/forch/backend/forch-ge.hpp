@@ -106,6 +106,11 @@ struct GEBackend : public Backend {
   std::pair<Tensor, Tensor> upload_mxfp8_from_block128(
     const Tensor &w_b128, const Tensor &s_b128);
 
+  /// Convert a 2D BF16 weight ([N, K], K % 64 == 0) into Ascend 950 native
+  /// MXFP8 ([N, K] FP8_E4M3 + [N, K/64, 2] FP8_E8M0) in low-RAM row chunks
+  /// directly into NPU HBM, returning lightweight DeviceConstRef handles.
+  std::pair<Tensor, Tensor> upload_mxfp8_from_bf16(const Tensor &w_bf16);
+
   Impl       *impl();
   const Impl *impl() const;
 };

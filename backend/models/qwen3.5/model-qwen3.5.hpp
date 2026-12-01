@@ -1078,12 +1078,12 @@ struct Qwen35MtpModel : public forch::nn::Module {
   RMSNormZeroCentered                       *norm;
   Qwen35RotaryEmbedding                     *rotary_emb;
   forch::nn::Embedding                      *embed_tokens_;
-  const VocabParallelLMHead                 *lm_head_;
+  VocabParallelLMHead                       *lm_head_;
 
   Qwen35MtpModel(const Qwen35Config &config,
     const engine::EngineConfig &engine_config,
     forch::nn::Embedding       *embed_tokens,
-    const VocabParallelLMHead  *lm_head)
+    VocabParallelLMHead        *lm_head)
       : embed_tokens_(embed_tokens), lm_head_(lm_head) {
     if (config.mtp_num_hidden_layers <= 0)
       throw std::invalid_argument("Qwen35MtpModel: mtp_num_hidden_layers <= 0");
@@ -1107,10 +1107,10 @@ struct Qwen35MtpModel : public forch::nn::Module {
   }
 
   template <typename BackendT> void convert_to_mxfp8(BackendT &backend) {
-    if (fc->is_fp8())
-      fc->convert_to_mxfp8(backend);
+    fc->convert_bf16_to_mxfp8(backend);
     for (size_t i = 0; i < layers->size(); ++i)
       (*layers)[i]->convert_to_mxfp8(backend);
+    lm_head_->init_mxfp8_draft(backend);
   }
 
   std::pair<forch::op::TopKOutputs, forch::Tensor> forward(
@@ -1138,7 +1138,7 @@ struct Qwen35MtpModel : public forch::nn::Module {
     auto sel_hidden = output_rows
       ? forch::op::index_select(0)(out_hidden, *output_rows)
       : out_hidden;
-    return {lm_head_->forward_topk(sel_hidden, 1), std::move(sel_hidden)};
+    return {lm_head_->forward_topk_draft(sel_hidden, 1), std::move(sel_hidden)};
   }
 };
 
