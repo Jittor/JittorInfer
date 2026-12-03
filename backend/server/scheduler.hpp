@@ -560,7 +560,8 @@ inline bool Scheduler::step(OutputSink &transport) {
 
   const int64_t k_spec = runner_->num_speculative_tokens();
   if (k_spec > 0 && num_prefill == 0 && num_decode > 0)
-    return step_speculative_verify(transport, k_spec, num_decode);
+    return step_speculative_verify(
+      transport, runner_->verify_spec_tokens(num_decode), num_decode);
 
   auto t0 = std::chrono::high_resolution_clock::now();
 
@@ -718,8 +719,8 @@ inline bool Scheduler::step(OutputSink &transport) {
 
 inline bool Scheduler::step_speculative_verify(
   OutputSink &transport, int64_t k_spec, int num_decode) {
-  auto          t0 = std::chrono::high_resolution_clock::now();
-  const int64_t M  = k_spec + 1;
+  auto    t0 = std::chrono::high_resolution_clock::now();
+  int64_t M  = k_spec + 1;
 
   std::vector<engine::SlotStep>     verify_steps(slots_.size());
   std::vector<std::vector<int64_t>> token_bufs(slots_.size());
@@ -728,18 +729,31 @@ inline bool Scheduler::step_speculative_verify(
   for (;;) {
     std::fill(verify_steps.begin(), verify_steps.end(), engine::SlotStep{});
     std::fill(start_positions.begin(), start_positions.end(), -1);
+    int     cur_dec    = 0;
+    int64_t min_drafts = INT64_MAX;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      if (slots_[i].status != SlotStatus::DECODING)
+        continue;
+      ++cur_dec;
+      min_drafts = std::min<int64_t>(
+        min_drafts, static_cast<int64_t>(slots_[i].draft_tokens.size()));
+    }
+    if (cur_dec == 0)
+      return false;
+    k_spec = runner_->verify_spec_tokens(cur_dec, min_drafts);
+    M      = k_spec + 1;
     int active_dec = 0;
     for (size_t i = 0; i < slots_.size(); ++i) {
       if (slots_[i].status != SlotStatus::DECODING)
         continue;
-      if (static_cast<int64_t>(slots_[i].draft_tokens.size()) != k_spec)
+      if (static_cast<int64_t>(slots_[i].draft_tokens.size()) < k_spec)
         throw std::logic_error(
-          "Scheduler: missing MTP draft tokens for decoding slot");
+          "Scheduler: missing speculative draft tokens for decoding slot");
       token_bufs[i].clear();
       token_bufs[i].reserve(static_cast<size_t>(M));
       token_bufs[i].push_back(slots_[i].req->next_token);
       token_bufs[i].insert(token_bufs[i].end(), slots_[i].draft_tokens.begin(),
-        slots_[i].draft_tokens.end());
+        slots_[i].draft_tokens.begin() + k_spec);
       start_positions[i] = slots_[i].cursor;
       verify_steps[i]    = {slots_[i].cursor, token_bufs[i]};
       ++active_dec;

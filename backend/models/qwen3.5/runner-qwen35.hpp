@@ -42,6 +42,7 @@
 
 #include "../common/runner.hpp"
 #include "config-qwen3.5.hpp"
+#include "model-dspark.hpp"
 #include "model-qwen3.5-moe.hpp"
 #include "model-qwen3.5.hpp"
 
@@ -106,7 +107,27 @@ public:
       },
       model_);
 
-    if (cfg.num_speculative_tokens > 0) {
+    std::optional<DSparkConfig> dspark_cfg;
+    if (!cfg.draft_model_path.empty()) {
+      const std::filesystem::path draft_dir(cfg.draft_model_path);
+      const auto draft_json =
+        nlohmann::json::parse(std::ifstream(draft_dir / "config.json"));
+      if (!DSparkConfig::is_dspark_json(draft_json))
+        throw std::invalid_argument(
+          "Qwen35Runner: draft_model_path is not a DSparkDraftModel: "
+          + cfg.draft_model_path);
+      if (config.is_moe || !fused_gdn || !cfg.optimization.fuse_attention)
+        throw std::invalid_argument(
+          "Qwen35Runner: DSpark2 requires dense fused-GDN + fuse_attention");
+      dspark_cfg.emplace(draft_json);
+      num_spec_tokens_ = cfg.num_speculative_tokens > 0
+        ? cfg.num_speculative_tokens
+        : dspark_cfg->block_size;
+      if (num_spec_tokens_ <= 0 || num_spec_tokens_ > 7)
+        throw std::invalid_argument(
+          "Qwen35Runner: DSpark2 num_speculative_tokens must be in [1, 7] "
+          "(verify_m <= 8)");
+    } else if (cfg.num_speculative_tokens > 0) {
       if (config.mtp_num_hidden_layers > 0 && !config.is_moe && fused_gdn) {
         num_spec_tokens_ = cfg.num_speculative_tokens;
       } else {
@@ -169,7 +190,61 @@ public:
     }
 
     int64_t max_hid_rows = 0;
-    if (num_spec_tokens_ > 0) {
+    if (dspark_cfg.has_value()) {
+      auto *dense_model = std::get<Qwen35ForCausalLM *>(model_);
+      auto &dspark_loader =
+        make_owned<forch::huggingface::Pretrained>(cfg.draft_model_path);
+      dspark_model_ = &make_owned<DSparkDraftModel>(*dspark_cfg, cfg,
+        dense_model->model->language_model->embed_tokens,
+        dense_model->lm_head);
+      dspark_model_->load(&dspark_loader, "");
+      if (cfg.optimization.use_mxfp8 || cfg.optimization.bf16_to_mxfp8) {
+        const auto td0 = std::chrono::steady_clock::now();
+        dspark_model_->convert_to_mxfp8(backend_);
+        const double dsecs =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - td0)
+            .count();
+        spdlog::info(
+          "Qwen35Runner: converted DSpark2 draft weights to MXFP8 in {:.2f}s",
+          dsecs);
+      }
+      dspark_loader.drop_page_cache();
+      malloc_trim(0);
+
+      max_hid_rows = std::max(
+        cfg.max_num_batched_tokens, cfg.max_num_request * verify_m);
+      cache::SlotMapConfig d_map;
+      d_map.slots    = cfg.max_num_request;
+      d_map.capacity = cfg.n_context + verify_m + num_spec_tokens_ + 4;
+      d_map.block_size = cfg.kv_cache.block_size;
+      d_map.paged      = cfg.kv_cache.paged;
+      if (d_map.paged) {
+        const int64_t min_pages =
+          cache::ceil_div(d_map.capacity, d_map.block_size);
+        d_map.num_pages =
+          std::max(cfg.kv_cache.num_pages, min_pages) + 2 * cfg.max_num_request;
+      }
+      d_map.padding_tokens = std::max(
+        max_hid_rows, cfg.max_num_request * (verify_m + num_spec_tokens_));
+      d_map.eviction_policy = cfg.kv_cache.eviction_policy;
+      d_map.prefix_caching  = false;
+      mtp_slot_map_         = cache::make_slot_map(d_map);
+
+      for (int64_t i = 0; i < dspark_cfg->num_hidden_layers; ++i) {
+        const auto *attn = (*dspark_model_->layers)[i]->self_attn;
+        const cache::HeadGeometry geometry{
+          attn->num_key_value_heads, dspark_cfg->head_dim};
+        auto &kv = make_owned<cache::FullAttentionCache>(
+          cache::FullAttentionCache::Config{&backend_,
+            mtp_slot_map_->storage_rows(), geometry, geometry,
+            forch::DType::BF16, "dspark_L" + std::to_string(i)});
+        kv.init();
+        mtp_kv_caches_.push_back(&kv);
+      }
+      mtp_hidden_pool_ = &make_owned<cache::Pool>(&backend_, "dspark_ctx_hidden",
+        max_hid_rows, dspark_cfg->hidden_size, forch::DType::BF16);
+      mtp_hidden_pool_->init();
+    } else if (num_spec_tokens_ > 0) {
       auto *dense_model = std::get<Qwen35ForCausalLM *>(model_);
       mtp_model_        = &make_owned<Qwen35MtpModel>(config, cfg,
                dense_model->model->language_model->embed_tokens,
@@ -225,11 +300,12 @@ public:
     }
 
     spdlog::info("Qwen35Runner: {} layers ({} full-attention / {} GDN), "
-                 "gdn_param_dtype={}, {}, mtp_spec_tokens={}",
+                 "gdn_param_dtype={}, {}, spec_mode={}, spec_tokens={}",
       layers, full_layers, layers - full_layers,
       config.gdn_param_dtype == forch::DType::FP32 ? "fp32" : "bf16",
       fused_gdn ? "native fused GDR with BF16 state"
                 : "FP32 eager GDR, single-token graphs, origin precision",
+      dspark_model_ ? "dspark2" : (num_spec_tokens_ > 0 ? "mtp" : "none"),
       num_spec_tokens_);
 
     if (!gdn_caches_.empty() && gdn_caches_[0]->reset_slot_direct(0)) {
@@ -245,6 +321,16 @@ public:
     std::optional<forch::Tensor> pending_hidden_wb;
     const auto                   forward = [&, fused_gdn](const ForwardInputs &in) {
       pending_hidden_wb.reset();
+      if (dspark_model_) {
+        auto *dense_model = std::get<Qwen35ForCausalLM *>(model_);
+        auto [topk, taps] = dense_model->forward_with_taps(
+          in, views_, fused_gdn, dspark_model_->config.target_layer_ids);
+        auto          ctx_hidden = dspark_model_->project_target_hidden(taps);
+        const int64_t rows       = ctx_hidden.shape()[0];
+        pending_hidden_wb        = slice_tracker(
+          mtp_hidden_pool_->overwrite_prefix(ctx_hidden, rows), "dspark_ctx_wb");
+        return topk;
+      }
       if (num_spec_tokens_ > 0) {
         auto [topk, full_hidden] = std::visit(
           [&](auto *model) {
@@ -313,7 +399,9 @@ public:
 
       bool dropped_after_first = false;
       for (int64_t d : d_buckets) {
-        build_verify_graph(d, verify_m, pf_attn, forward, write_back);
+        const int64_t vm =
+          dspark_model_ ? dspark_verify_m_for_d(d, num_spec_tokens_) : verify_m;
+        build_verify_graph(d, vm, pf_attn, forward, write_back);
         if (!dropped_after_first) {
           loader.drop_page_cache();
           malloc_trim(0);
@@ -337,25 +425,34 @@ public:
           forward, write_back);
       }
 
-      // 1-layer MTP draft graphs (Compact PagedBSND)
-      const auto mtp_draft_attn = cfg.optimization.fuse_attention
-        ? (mtp_slot_map_->paged() ? cache::AttentionType::PagedBSND
-                                  : cache::AttentionType::BSND)
-        : cache::AttentionType::Eager;
-      for (int64_t d : d_buckets)
-        build_mtp_draft_graph(d, mtp_draft_attn);
+      if (dspark_model_) {
+        for (int64_t tq : pf_buckets)
+          build_dspark_prefill_inject_graph(tq);
+        for (int64_t d : d_buckets) {
+          const int64_t vm = dspark_verify_m_for_d(d, num_spec_tokens_);
+          build_dspark_commit_draft_graph(d, vm);
+        }
+      } else {
+        // 1-layer MTP draft graphs (Compact PagedBSND)
+        const auto mtp_draft_attn = cfg.optimization.fuse_attention
+          ? (mtp_slot_map_->paged() ? cache::AttentionType::PagedBSND
+                                    : cache::AttentionType::BSND)
+          : cache::AttentionType::Eager;
+        for (int64_t d : d_buckets)
+          build_mtp_draft_graph(d, mtp_draft_attn);
 
-      // 1-layer MTP extend graphs (varlen TND)
-      std::set<int64_t> ext_buckets;
-      for (int64_t d : d_buckets)
-        ext_buckets.insert(d * verify_m);
-      for (int64_t b : pf_buckets) {
-        if (b < max_hid_rows)
-          ext_buckets.insert(b);
+        // 1-layer MTP extend graphs (varlen TND)
+        std::set<int64_t> ext_buckets;
+        for (int64_t d : d_buckets)
+          ext_buckets.insert(d * verify_m);
+        for (int64_t b : pf_buckets) {
+          if (b < max_hid_rows)
+            ext_buckets.insert(b);
+        }
+        ext_buckets.insert(max_hid_rows);
+        for (int64_t tq : ext_buckets)
+          build_mtp_extend_graph(tq, pf_attn);
       }
-      ext_buckets.insert(max_hid_rows);
-      for (int64_t tq : ext_buckets)
-        build_mtp_extend_graph(tq, pf_attn);
     } else {
       // Non-MTP mode: exact original multi-bucket Compact Decode + Prefill.
       if (fused_gdn) {
@@ -418,11 +515,25 @@ public:
     verify_graphs_.clear();
     mtp_extend_graphs_.clear();
     mtp_draft_graphs_.clear();
+    dspark_prefill_inject_graphs_.clear();
+    dspark_commit_draft_graphs_.clear();
     reset_graph_.reset();
   }
 
   int64_t num_speculative_tokens() const override {
     return num_spec_tokens_;
+  }
+
+  int64_t verify_spec_tokens(
+    int64_t num_decode, int64_t min_avail_drafts = INT64_MAX) const override {
+    if (num_spec_tokens_ <= 0)
+      return 0;
+    for (const auto &g : verify_graphs_) {
+      if (g.d_slots >= num_decode && (g.verify_m - 1) <= min_avail_drafts)
+        return g.verify_m - 1;
+    }
+    return verify_graphs_.empty() ? num_spec_tokens_
+                                  : (verify_graphs_.back().verify_m - 1);
   }
 
   void reset_slot(int64_t slot) override {
@@ -451,37 +562,44 @@ public:
     if (num_spec_tokens_ <= 0)
       throw std::logic_error("Qwen35Runner: MTP not enabled");
     const int64_t B = cfg_.max_num_request;
-    const int64_t M = num_spec_tokens_ + 1;
 
     std::vector<int64_t> counts(B, 0);
     int64_t              num_active = 0;
+    int64_t              m_in       = 0;
     for (int64_t sid = 0; sid < B; ++sid) {
       counts[sid] = static_cast<int64_t>(verify_steps[sid].tokens.size());
       if (counts[sid] > 0) {
-        if (counts[sid] != M)
-          throw std::runtime_error("Qwen35Runner::step_verify: expected M="
-            + std::to_string(M) + " tokens, got "
-            + std::to_string(counts[sid]));
+        if (m_in == 0)
+          m_in = counts[sid];
+        else if (counts[sid] != m_in)
+          throw std::runtime_error(
+            "Qwen35Runner::step_verify: mixed token counts in verify batch");
         ++num_active;
       }
     }
     engine::VerifyStepOutput out;
     out.vals.resize(B);
     out.indices.resize(B);
-    out.tokens_per_slot = M;
-    out.top_k           = cfg_.logits_topk;
-    if (num_active == 0)
+    out.top_k = cfg_.logits_topk;
+    if (num_active == 0) {
+      out.tokens_per_slot = num_spec_tokens_ + 1;
       return out;
+    }
 
     const VerifyGraph *vg = nullptr;
     for (const auto &g : verify_graphs_) {
-      if (g.d_slots >= num_active) {
+      if (g.d_slots >= num_active && g.verify_m == m_in) {
         vg = &g;
         break;
       }
     }
     if (!vg)
-      throw std::runtime_error("Qwen35Runner: no verify graph fits batch");
+      throw std::runtime_error("Qwen35Runner: no verify graph fits batch (D="
+        + std::to_string(num_active) + ", M=" + std::to_string(m_in) + ")");
+
+    const int64_t M     = vg->verify_m;
+    last_verify_m_      = M;
+    out.tokens_per_slot = M;
 
     const int64_t        D = vg->d_slots;
     const int64_t        T = D * M;
@@ -559,6 +677,44 @@ public:
     if (num_spec_tokens_ <= 0)
       return drafts;
 
+    if (dspark_model_) {
+      std::vector<int64_t>              counts(B, 0);
+      std::vector<int64_t>              positions, hidden_indices;
+      std::vector<std::vector<int64_t>> slot_tok_buf(B);
+      std::vector<int64_t>              draft_sids;
+      std::vector<int64_t>              anchor_for_sid(B, 0);
+      for (int64_t sid = 0; sid < B; ++sid) {
+        if (!active_mask[sid] || prefill_steps[sid].tokens.empty())
+          continue;
+        const int64_t n =
+          static_cast<int64_t>(prefill_steps[sid].tokens.size());
+        const int64_t h_base = last_prefill_slot_row_[sid];
+        if (h_base < 0)
+          throw std::logic_error("Qwen35Runner: missing prefill hidden base");
+        counts[sid] = n;
+        slot_tok_buf[sid].assign(
+          prefill_steps[sid].tokens.begin(), prefill_steps[sid].tokens.end());
+        for (int64_t j = 0; j < n; ++j) {
+          positions.push_back(prefill_steps[sid].start_position + j);
+          hidden_indices.push_back(h_base + j);
+        }
+        if (prefill_done[sid]) {
+          draft_sids.push_back(sid);
+          anchor_for_sid[sid] = next_tokens[sid];
+        }
+      }
+      if (!positions.empty()) {
+        run_dspark_prefill_inject(
+          counts, std::move(positions), std::move(hidden_indices), slot_tok_buf);
+      }
+      if (!draft_sids.empty()) {
+        std::vector<int64_t> zero_ctx(B, 0);
+        drafts = run_dspark_commit_and_draft(
+          draft_sids, zero_ctx, last_prefill_slot_row_, anchor_for_sid);
+      }
+      return drafts;
+    }
+
     std::vector<int64_t>              counts(B, 0);
     std::vector<int64_t>              ids, positions, hidden_indices;
     std::vector<int64_t>              output_rows(B, 0);
@@ -608,6 +764,37 @@ public:
     std::vector<std::vector<int64_t>> drafts(B);
     if (num_spec_tokens_ <= 0)
       return drafts;
+
+    if (dspark_model_) {
+      std::vector<int64_t> ctx_counts(B, 0);
+      std::vector<int64_t> anchor_for_sid(B, 0);
+      std::vector<int64_t> draft_sids;
+      for (int64_t sid = 0; sid < B; ++sid) {
+        if (accepted_tokens[sid].empty())
+          continue;
+        const int64_t a = static_cast<int64_t>(accepted_tokens[sid].size());
+        slot_map()->rewind(sid, start_positions[sid] + a);
+        gdn_state_offset_[sid] = a - 1;
+        if (a == last_verify_m_) {
+          gdn_state_bank_[sid] ^= 1;
+          gdn_replay_len_[sid] = 0;
+        } else {
+          gdn_replay_len_[sid] = a;
+        }
+        if (last_verify_slot_row_[sid] < 0)
+          throw std::logic_error("Qwen35Runner: missing verify hidden base");
+        if (mtp_slot_map_->positions()[sid] != start_positions[sid])
+          throw std::logic_error("Qwen35Runner: DSpark draft KV cursor mismatch");
+        ctx_counts[sid]     = a;
+        anchor_for_sid[sid] = accepted_tokens[sid].back();
+        draft_sids.push_back(sid);
+      }
+      if (!draft_sids.empty()) {
+        drafts = run_dspark_commit_and_draft(
+          draft_sids, ctx_counts, last_verify_slot_row_, anchor_for_sid);
+      }
+      return drafts;
+    }
 
     std::vector<int64_t> counts(B, 0);
     std::vector<int64_t> ids, positions, hidden_indices;
@@ -673,6 +860,26 @@ private:
     cache::AttentionType                       attention_type = cache::AttentionType::PagedBSND;
     std::unique_ptr<forch::GEBackend::GEGraph> executable;
   };
+  struct DSparkPrefillInjectGraph {
+    int64_t                                    tokens = 0;
+    std::unique_ptr<forch::GEBackend::GEGraph> executable;
+  };
+  struct DSparkCommitDraftGraph {
+    int64_t                                    d_slots  = 0;
+    int64_t                                    verify_m = 0;
+    int64_t                                    k_draft  = 0;
+    std::unique_ptr<forch::GEBackend::GEGraph> executable;
+  };
+
+  static int64_t dspark_verify_m_for_d(int64_t d, int64_t max_spec) {
+    // At D <= 16 (T <= 128), target Verify is still below Ascend 950PR's FP8
+    // compute ridge point, so keep full M = max_spec + 1 (e.g. 8) for maximum
+    // acceptance length. At D >= 32, drop to M = 4 so target Verify halves
+    // compute and GdnVerifyFused950 uses its 1-pass fast path.
+    if (d >= 32)
+      return std::min<int64_t>(max_spec, 3) + 1;
+    return max_spec + 1;
+  }
 
   static forch::Tensor slice_tracker(
     const forch::Tensor &pool, const std::string &name) {
@@ -939,6 +1146,279 @@ private:
     return drafts;
   }
 
+  void build_dspark_prefill_inject_graph(int64_t tq) {
+    const std::string name = "dspark_pf_inject_" + std::to_string(tq);
+    auto              position_ids =
+      forch::op::create_input({tq}, forch::DType::INT64).set_name("position_ids");
+    auto hidden_indices = forch::op::create_input({tq}, forch::DType::INT64)
+                            .set_name("hidden_indices");
+    auto write_rows = forch::op::create_input({tq}, forch::DType::INT64, true)
+                        .set_name("write_rows");
+    auto ctx_hidden =
+      forch::op::index_select(0)(mtp_hidden_pool_->input(), hidden_indices);
+    auto trackers = dspark_model_->inject_ctx_kv(
+      ctx_hidden, position_ids, write_rows, mtp_kv_caches_);
+    auto wb   = fold_trackers(trackers, "dspark_pf_inj_wb");
+    auto exec = std::make_unique<forch::GEBackend::GEGraph>(
+      backend_.build(forch::Graph({wb}).set_name(name),
+        {.precision_mode = cfg_.optimization.ge_precision_mode,
+          .enable_host_input_indexes = false}));
+    exec->compile();
+    exec->load();
+    dspark_prefill_inject_graphs_.push_back({tq, std::move(exec)});
+    spdlog::info("{}: graph compiled (tq={})", name, tq);
+  }
+
+  void build_dspark_commit_draft_graph(int64_t d, int64_t verify_m) {
+    const int64_t     gamma   = num_spec_tokens_;
+    const int64_t     k_draft = std::min(gamma, std::max<int64_t>(1, verify_m - 1));
+    const int64_t     t_ctx   = d * verify_m;
+    const int64_t     t_noise = d * gamma;
+    const int64_t     cols    = mtp_slot_map_->table_columns();
+    const int64_t     blk     = mtp_slot_map_->block_size();
+    const std::string name    = "dspark_commit_draft_" + std::to_string(d);
+
+    auto ctx_hidden_indices =
+      forch::op::create_input({t_ctx}, forch::DType::INT64)
+        .set_name("ctx_hidden_indices");
+    auto ctx_position_ids =
+      forch::op::create_input({t_ctx}, forch::DType::INT64)
+        .set_name("ctx_position_ids");
+    auto ctx_write_rows =
+      forch::op::create_input({t_ctx}, forch::DType::INT64, true)
+        .set_name("ctx_write_rows");
+    auto noise_input_ids =
+      forch::op::create_input({t_noise}, forch::DType::INT64)
+        .set_name("noise_input_ids");
+    auto noise_position_ids =
+      forch::op::create_input({t_noise}, forch::DType::INT64)
+        .set_name("noise_position_ids");
+    auto noise_write_rows =
+      forch::op::create_input({t_noise}, forch::DType::INT64, true)
+        .set_name("noise_write_rows");
+    auto anchor_tokens = forch::op::create_input({d}, forch::DType::INT64)
+                           .set_name("anchor_tokens");
+    auto kv_lengths = forch::op::create_input({d}, forch::DType::INT64, true)
+                        .set_name("kv_lengths");
+    auto block_table =
+      forch::op::create_input({d, cols}, forch::DType::INT32)
+        .set_name("block_table");
+
+    auto ctx_hidden = forch::op::index_select(0)(
+      mtp_hidden_pool_->input(), ctx_hidden_indices);
+    auto draft_tokens =
+      dspark_model_
+        ->forward_commit_and_draft(ctx_hidden, ctx_position_ids, ctx_write_rows,
+          noise_input_ids, noise_position_ids, noise_write_rows, anchor_tokens,
+          kv_lengths, block_table, d, gamma, k_draft, blk, mtp_kv_caches_)
+        .set_name("draft_tokens");
+
+    auto exec = std::make_unique<forch::GEBackend::GEGraph>(
+      backend_.build(forch::Graph({draft_tokens}).set_name(name),
+        {.precision_mode = cfg_.optimization.ge_precision_mode,
+          .enable_host_input_indexes = false}));
+    exec->compile();
+    exec->load();
+    dspark_commit_draft_graphs_.push_back({d, verify_m, k_draft, std::move(exec)});
+    spdlog::info(
+      "{}: graph compiled (D={}, gamma={}, k_draft={}, t_ctx={}, t_noise={})",
+      name, d, gamma, k_draft, t_ctx, t_noise);
+  }
+
+  void run_dspark_prefill_inject(const std::vector<int64_t> &counts,
+    std::vector<int64_t> positions, std::vector<int64_t> hidden_indices,
+    const std::vector<std::vector<int64_t>> &slot_tokens) {
+    const int64_t                   B     = cfg_.max_num_request;
+    const int64_t                   total = static_cast<int64_t>(positions.size());
+    const DSparkPrefillInjectGraph *ig    = nullptr;
+    for (const auto &g : dspark_prefill_inject_graphs_) {
+      if (g.tokens >= total) {
+        ig = &g;
+        break;
+      }
+    }
+    if (!ig)
+      throw std::runtime_error(
+        "Qwen35Runner: no dspark_pf_inject graph fits total="
+        + std::to_string(total));
+    const int64_t T = ig->tokens;
+    positions.resize(static_cast<size_t>(T), 0);
+    hidden_indices.resize(static_cast<size_t>(T), 0);
+
+    mtp_slot_map_->reserve(counts);
+    auto write_rows =
+      mtp_slot_map_->write_rows(counts, T, cache::PackType::Compact);
+
+    forch::TensorList inputs;
+    inputs.push_back(forch::op::load_from_vector(std::move(positions), {T})
+                       .set_name("position_ids"));
+    inputs.push_back(forch::op::load_from_vector(std::move(hidden_indices), {T})
+                       .set_name("hidden_indices"));
+    inputs.push_back(forch::op::load_from_vector(std::move(write_rows), {T})
+                       .set_name("write_rows"));
+    inputs.push_back(mtp_hidden_pool_->tensor());
+    for (const auto *kv : mtp_kv_caches_)
+      kv->feed(inputs);
+
+    ig->executable->run(inputs);
+
+    cache::SlotTokens st(B);
+    for (int64_t sid = 0; sid < B; ++sid)
+      st[sid] = slot_tokens[sid];
+    mtp_slot_map_->commit(st);
+  }
+
+  std::vector<std::vector<int64_t>> run_dspark_commit_and_draft(
+    const std::vector<int64_t> &active_sids,
+    const std::vector<int64_t> &ctx_counts,
+    const std::vector<int64_t> &ctx_h_bases,
+    const std::vector<int64_t> &anchor_for_sid) {
+    const int64_t                     B          = cfg_.max_num_request;
+    const int64_t                     gamma      = num_spec_tokens_;
+    const int64_t                     num_active = static_cast<int64_t>(active_sids.size());
+    std::vector<std::vector<int64_t>> drafts(B);
+    if (num_active == 0)
+      return drafts;
+
+    const DSparkCommitDraftGraph *cg = nullptr;
+    for (const auto &g : dspark_commit_draft_graphs_) {
+      if (g.d_slots >= num_active) {
+        cg = &g;
+        break;
+      }
+    }
+    if (!cg)
+      throw std::runtime_error(
+        "Qwen35Runner: no dspark_commit_draft graph fits batch");
+
+    const int64_t D       = cg->d_slots;
+    const int64_t M       = cg->verify_m;
+    const int64_t t_ctx   = D * M;
+    const int64_t t_noise = D * gamma;
+    const int64_t cols    = mtp_slot_map_->table_columns();
+    const int64_t mask_id = dspark_model_->config.mask_token_id;
+
+    // Reserve both newly committed context tokens (ctx_counts[sid]) and
+    // temporary noise tokens (gamma) in one atomic reservation.
+    std::vector<int64_t> res_counts(B, 0);
+    std::vector<int64_t> cur_pos(num_active, 0);
+    for (int64_t i = 0; i < num_active; ++i) {
+      const int64_t sid = active_sids[i];
+      cur_pos[i]        = mtp_slot_map_->positions()[sid];
+      res_counts[sid]   = ctx_counts[sid] + gamma;
+    }
+    mtp_slot_map_->reserve(res_counts);
+
+    std::vector<int64_t> ctx_hidden_indices(static_cast<size_t>(t_ctx), 0);
+    std::vector<int64_t> ctx_position_ids(static_cast<size_t>(t_ctx), 0);
+    std::vector<int64_t> ctx_write_rows(static_cast<size_t>(t_ctx), 0);
+    int64_t              ctx_k   = 0;
+    int64_t              pad_idx = 0;
+    for (int64_t i = 0; i < num_active; ++i) {
+      const int64_t sid = active_sids[i];
+      const int64_t a   = ctx_counts[sid];
+      for (int64_t j = 0; j < a; ++j) {
+        if (ctx_k >= t_ctx)
+          throw std::runtime_error("Qwen35Runner: DSpark ctx_k overflow");
+        ctx_hidden_indices[ctx_k] = ctx_h_bases[sid] + j;
+        ctx_position_ids[ctx_k]   = cur_pos[i] + j;
+        ctx_write_rows[ctx_k]     = mtp_slot_map_->physical_row(sid, cur_pos[i] + j);
+        ++ctx_k;
+      }
+    }
+    for (; ctx_k < t_ctx; ++ctx_k)
+      ctx_write_rows[ctx_k] = mtp_slot_map_->padding_row(pad_idx++);
+
+    const auto           full_tbl = mtp_slot_map_->block_table(B);
+    std::vector<int64_t> noise_input_ids(static_cast<size_t>(t_noise), mask_id);
+    std::vector<int64_t> noise_position_ids(static_cast<size_t>(t_noise), 0);
+    std::vector<int64_t> noise_write_rows(static_cast<size_t>(t_noise), 0);
+    std::vector<int64_t> anchor_tokens(static_cast<size_t>(D), 0);
+    std::vector<int64_t> kv_lengths(static_cast<size_t>(D), gamma);
+    std::vector<int32_t> block_table(static_cast<size_t>(D * cols), 0);
+
+    for (int64_t i = 0; i < num_active; ++i) {
+      const int64_t sid         = active_sids[i];
+      const int64_t new_ctx_len = cur_pos[i] + ctx_counts[sid];
+      const int64_t anchor      = anchor_for_sid[sid];
+      anchor_tokens[i]          = anchor;
+      kv_lengths[i]             = new_ctx_len + gamma;
+      std::copy_n(
+        full_tbl.data() + sid * cols, cols, block_table.data() + i * cols);
+      for (int64_t g = 0; g < gamma; ++g) {
+        noise_input_ids[i * gamma + g]    = (g == 0) ? anchor : mask_id;
+        noise_position_ids[i * gamma + g] = new_ctx_len + g;
+        noise_write_rows[i * gamma + g] =
+          mtp_slot_map_->physical_row(sid, new_ctx_len + g);
+      }
+    }
+    for (int64_t i = num_active; i < D; ++i) {
+      for (int64_t g = 0; g < gamma; ++g) {
+        noise_position_ids[i * gamma + g] = g;
+        noise_write_rows[i * gamma + g]   = mtp_slot_map_->padding_row(pad_idx++);
+      }
+    }
+
+    forch::TensorList inputs;
+    inputs.push_back(
+      forch::op::load_from_vector(std::move(ctx_hidden_indices), {t_ctx})
+        .set_name("ctx_hidden_indices"));
+    inputs.push_back(
+      forch::op::load_from_vector(std::move(ctx_position_ids), {t_ctx})
+        .set_name("ctx_position_ids"));
+    inputs.push_back(
+      forch::op::load_from_vector(std::move(ctx_write_rows), {t_ctx})
+        .set_name("ctx_write_rows"));
+    inputs.push_back(
+      forch::op::load_from_vector(std::move(noise_input_ids), {t_noise})
+        .set_name("noise_input_ids"));
+    inputs.push_back(
+      forch::op::load_from_vector(std::move(noise_position_ids), {t_noise})
+        .set_name("noise_position_ids"));
+    inputs.push_back(
+      forch::op::load_from_vector(std::move(noise_write_rows), {t_noise})
+        .set_name("noise_write_rows"));
+    inputs.push_back(forch::op::load_from_vector(std::move(anchor_tokens), {D})
+                       .set_name("anchor_tokens"));
+    inputs.push_back(forch::op::load_from_vector(std::move(kv_lengths), {D})
+                       .set_name("kv_lengths"));
+    inputs.push_back(
+      forch::op::load_from_vector(std::move(block_table), {D, cols})
+        .set_name("block_table"));
+    inputs.push_back(mtp_hidden_pool_->tensor());
+    for (const auto *kv : mtp_kv_caches_)
+      kv->feed(inputs);
+
+    const int64_t k_draft = cg->k_draft;
+    auto          outputs = cg->executable->run(inputs);
+    const auto   &dt      = outputs.get("draft_tokens");
+    const auto   *dr      = dynamic_cast<const forch::op::Runtime *>(dt.get_op());
+    if (!dr || dt.dtype() != forch::DType::INT64 || dt.shape().size() != 2
+      || dt.shape()[0] != D || dt.shape()[1] != k_draft)
+      throw std::runtime_error("Qwen35Runner: invalid dspark draft_tokens");
+    const auto *tok_ptr = reinterpret_cast<const int64_t *>(dr->get_data());
+    for (int64_t i = 0; i < num_active; ++i) {
+      const int64_t sid = active_sids[i];
+      drafts[sid].assign(tok_ptr + i * k_draft, tok_ptr + (i + 1) * k_draft);
+    }
+
+    // Commit reserved tokens and rewind back past the temporary noise block
+    // so only the newly accepted context tokens remain committed.
+    std::vector<std::vector<int64_t>> dummy_toks(B);
+    cache::SlotTokens                 st(B);
+    for (int64_t i = 0; i < num_active; ++i) {
+      const int64_t sid = active_sids[i];
+      dummy_toks[sid].assign(static_cast<size_t>(res_counts[sid]), 0);
+      st[sid] = dummy_toks[sid];
+    }
+    mtp_slot_map_->commit(st);
+    for (int64_t i = 0; i < num_active; ++i) {
+      const int64_t sid = active_sids[i];
+      mtp_slot_map_->rewind(sid, cur_pos[i] + ctx_counts[sid]);
+    }
+    return drafts;
+  }
+
   void on_step_packed(const engine::TokenBatch &batch) override {
     if (num_spec_tokens_ <= 0)
       return;
@@ -1033,7 +1513,9 @@ private:
   std::vector<Qwen35CacheView>                              views_;
 
   int64_t                                   num_spec_tokens_ = 0;
+  int64_t                                   last_verify_m_   = 1;
   Qwen35MtpModel                           *mtp_model_       = nullptr;
+  DSparkDraftModel                         *dspark_model_    = nullptr;
   std::unique_ptr<cache::SlotMap>           mtp_slot_map_;
   std::unique_ptr<cache::AttentionMetadata> mtp_attention_;
   std::vector<cache::FullAttentionCache *>  mtp_kv_caches_;
@@ -1052,6 +1534,8 @@ private:
   std::vector<VerifyGraph>                   verify_graphs_;
   std::vector<MtpExtendGraph>                mtp_extend_graphs_;
   std::vector<MtpDraftGraph>                 mtp_draft_graphs_;
+  std::vector<DSparkPrefillInjectGraph>      dspark_prefill_inject_graphs_;
+  std::vector<DSparkCommitDraftGraph>        dspark_commit_draft_graphs_;
 };
 
 } // namespace finer::models::qwen35

@@ -1039,23 +1039,43 @@ struct Qwen35TextModel : public forch::nn::Module {
       (*layers)[i]->convert_to_mxfp8(backend, include_bf16);
   }
 
-  forch::Tensor forward(const ForwardInputs &in,
-    const std::vector<Qwen35CacheView> &caches, bool fused_gdn) const {
+  std::pair<forch::Tensor, std::vector<forch::Tensor>> forward_with_taps(
+    const ForwardInputs &in, const std::vector<Qwen35CacheView> &caches,
+    bool fused_gdn, const std::vector<int64_t> &tap_layer_ids) const {
     if (caches.size() < layers->size())
       throw forch::exception("qwen3.5: missing layer caches");
-    auto                         hidden_states       = embed_tokens->forward(in.input_ids);
+    auto                         hidden_states = embed_tokens->forward(in.input_ids);
     auto                         position_embeddings = rotary_emb->forward(in.position_ids);
-    std::optional<forch::Tensor> residual;
+    std::optional<forch::Tensor>              residual;
+    std::vector<std::optional<forch::Tensor>> taps_opt(tap_layer_ids.size());
     for (size_t i = 0; i < layers->size(); ++i) {
       auto [h, res] = (*layers)[i]->forward_residual(std::move(hidden_states),
         std::move(residual), caches[i], position_embeddings, in, fused_gdn);
       hidden_states = std::move(h);
       residual      = std::move(res);
+      for (size_t t = 0; t < tap_layer_ids.size(); ++t) {
+        if (static_cast<int64_t>(i) == tap_layer_ids[t]) {
+          taps_opt[t] = residual ? forch::op::add(hidden_states, *residual)
+                                 : hidden_states;
+        }
+      }
+    }
+    std::vector<forch::Tensor> taps;
+    taps.reserve(tap_layer_ids.size());
+    for (size_t t = 0; t < taps_opt.size(); ++t) {
+      if (!taps_opt[t].has_value())
+        throw forch::exception("qwen3.5: tap_layer_id out of range");
+      taps.push_back(std::move(*taps_opt[t]));
     }
     if (residual)
       hidden_states = forch::op::add(hidden_states, *residual);
 
-    return norm->forward(hidden_states);
+    return {norm->forward(hidden_states), std::move(taps)};
+  }
+
+  forch::Tensor forward(const ForwardInputs &in,
+    const std::vector<Qwen35CacheView> &caches, bool fused_gdn) const {
+    return forward_with_taps(in, caches, fused_gdn, {}).first;
   }
 };
 
@@ -1072,6 +1092,12 @@ struct Qwen35Model : public forch::nn::Module {
   template <typename BackendT>
   void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
     language_model->convert_to_mxfp8(backend, include_bf16);
+  }
+
+  std::pair<forch::Tensor, std::vector<forch::Tensor>> forward_with_taps(
+    const ForwardInputs &in, const std::vector<Qwen35CacheView> &caches,
+    bool fused_gdn, const std::vector<int64_t> &tap_layer_ids) const {
+    return language_model->forward_with_taps(in, caches, fused_gdn, tap_layer_ids);
   }
 
   forch::Tensor forward(const ForwardInputs &in,
@@ -1097,6 +1123,18 @@ struct Qwen35ForCausalLM : public forch::nn::Module {
   template <typename BackendT>
   void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
     model->convert_to_mxfp8(backend, include_bf16);
+  }
+
+  std::pair<forch::op::TopKOutputs, std::vector<forch::Tensor>>
+  forward_with_taps(const ForwardInputs &in,
+    const std::vector<Qwen35CacheView> &caches, bool fused_gdn,
+    const std::vector<int64_t> &tap_layer_ids) const {
+    auto [full_hidden, taps] =
+      model->forward_with_taps(in, caches, fused_gdn, tap_layer_ids);
+    auto hidden = in.output_rows
+      ? forch::op::index_select(0)(full_hidden, *in.output_rows)
+      : full_hidden;
+    return {lm_head->forward(hidden), std::move(taps)};
   }
 
   std::pair<forch::op::TopKOutputs, forch::Tensor> forward_with_hidden(

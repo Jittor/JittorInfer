@@ -148,6 +148,14 @@ public:
     return 0;
   }
 
+  /// Active speculative verify count K_verify <= num_speculative_tokens() for
+  /// a decode batch of size `num_decode` with at least `min_avail_drafts`
+  /// cached draft tokens per slot (allows concurrency-adaptive M & k_draft).
+  virtual int64_t verify_spec_tokens(
+    int64_t /*num_decode*/, int64_t /*min_avail_drafts*/ = INT64_MAX) const {
+    return num_speculative_tokens();
+  }
+
   /// Probe whether verify_steps (M = K + 1 tokens per active slot) fit in KV.
   virtual bool can_run_verify(
     const std::vector<SlotStep> &verify_steps) const {

@@ -53,6 +53,20 @@ public:
       write(v_, cfg_.v, std::move(value), in)};
   }
 
+  /// Scatter K/V [T, heads, dim] using an explicit physical-row index tensor
+  /// [T] (used by DSpark2 dual-source context/noise KV updates).
+  std::pair<forch::Tensor, forch::Tensor> update_rows(
+    forch::Tensor key, forch::Tensor value, const forch::Tensor &write_rows) {
+    const auto tokens = key.shape()[0];
+    auto       ku     = k_.scatter(
+      write_rows, forch::op::reshape({tokens, k_.width()})(std::move(key)));
+    auto vu = v_.scatter(
+      write_rows, forch::op::reshape({tokens, v_.width()})(std::move(value)));
+    return {forch::op::reshape({k_.rows(), cfg_.k.heads, cfg_.k.dim})(
+              std::move(ku)),
+      forch::op::reshape({v_.rows(), cfg_.v.heads, cfg_.v.dim})(std::move(vu))};
+  }
+
   void feed(forch::TensorList &inputs) const {
     inputs.push_back(k_.tensor());
     inputs.push_back(v_.tensor());

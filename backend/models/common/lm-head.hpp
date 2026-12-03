@@ -42,6 +42,27 @@ public:
     return forward_topk(hidden, top_k_);
   }
 
+  /// Draft-only raw logits projection (BF16 or MXFP8 when initialized) for
+  /// drafters such as DSpark2 that add a Markov bigram bias before TopK.
+  bool has_mxfp8_draft() const {
+    return draft_mx_w_.has_value() && draft_mx_s_.has_value();
+  }
+
+  forch::Tensor forward_logits_draft_prequant(
+    const forch::nn::Fp8QuantizedInput &qx) const {
+    return forch::nn::fp8_matmul_prequant(
+      qx, *draft_mx_w_, *draft_mx_s_, nullptr);
+  }
+
+  forch::Tensor forward_logits_draft(const forch::Tensor &hidden) const {
+    if (draft_mx_w_ && draft_mx_s_ && hidden.dtype() == forch::DType::BF16) {
+      auto qx = forch::nn::fp8_quantize_input_mx(hidden);
+      return forch::nn::fp8_matmul_prequant(
+        qx, *draft_mx_w_, *draft_mx_s_, nullptr);
+    }
+    return ColumnParallelLinear::forward(hidden);
+  }
+
   /// Draft-only projection for speculative MTP heads: uses an MXFP8 copy of
   /// lm_head when initialized (halving 2.54 GB BF16 HBM traffic while keeping
   /// the main model's verification lm_head in exact BF16).

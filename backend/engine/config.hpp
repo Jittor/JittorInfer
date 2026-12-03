@@ -124,8 +124,12 @@ struct EngineConfig {
   // -1 means all layers
   int64_t n_model_layers = -1;
 
-  // MTP (NEXTN) speculative decoding draft tokens per step (0 = disabled, 1..3).
+  // Speculative decoding draft tokens per step (0 = disabled, MTP: 1..3,
+  // DSpark2: auto-inferred from draft_model_path's block_size when 0).
   int64_t num_speculative_tokens = 0;
+
+  // Optional external draft model checkpoint path (e.g. DSpark2 draft model).
+  std::string draft_model_path;
 
   // Tensor-parallel group. JSON gives only the size; bin/ fills in the rank
   // after checking it against the launched MPI world.
@@ -161,9 +165,10 @@ struct EngineConfig {
         ">= max_num_request");
     n_model_layers         = j.value("n_model_layers", -1);
     num_speculative_tokens = j.value("num_speculative_tokens", int64_t{0});
-    if (num_speculative_tokens < 0 || num_speculative_tokens > 3)
+    if (num_speculative_tokens < 0 || num_speculative_tokens > 16)
       throw std::invalid_argument(
-        "EngineConfig: num_speculative_tokens must be in [0, 3]");
+        "EngineConfig: num_speculative_tokens must be in [0, 16]");
+    draft_model_path = j.value("draft_model_path", std::string{});
     tp = forch::ProcessGroup(0, j.value("tensor_parallel_size", 1));
   }
 };
