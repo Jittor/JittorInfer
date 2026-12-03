@@ -402,4 +402,41 @@ inline auto qsa_sparse_attention950(float softmax_scale = 0.0625F) {
     std::make_unique<QsaSparseAttention950>(softmax_scale)};
 }
 
+/**
+ * Custom Ascend 950 fused Slice + Add + ArgMax kernel (AddArgMax950):
+ *   out[d, 0] = argmax_v (base_logits[step_idx, d, v] + bias[d, v])
+ *
+ * Inputs:
+ *   [0] base_logits [gamma, D, V] BF16 (or [D, V] BF16 when step_idx == 0)
+ *   [1] bias        [D, V] BF16
+ * Output:
+ *   out [D, 1] INT64
+ */
+struct AddArgMax950 : public Function {
+  int64_t step_idx;
+
+  explicit AddArgMax950(int64_t step_idx_ = 0) : step_idx(step_idx_) {}
+
+  Shape shape(const TensorList &input) const override {
+    if (input.size() != 2)
+      throw exception("add_argmax950: expects 2 inputs (base_logits, bias)");
+    const auto &bs = input[1].shape();
+    if (bs.size() != 2 || bs[0] <= 0 || bs[1] <= 0)
+      throw exception("add_argmax950: bias must be 2D [D, V]");
+    return {bs[0], 1};
+  }
+
+  DType dtype(const TensorList & /*input*/) const override {
+    return DType::INT64;
+  }
+
+  void dump(std::ostream &os) const override {
+    os << "AddArgMax950(step_idx=" << step_idx << ')';
+  }
+};
+
+inline auto add_argmax950(int64_t step_idx = 0) {
+  return TensorBuildCurry<2>{std::make_unique<AddArgMax950>(step_idx)};
+}
+
 } // namespace forch::op

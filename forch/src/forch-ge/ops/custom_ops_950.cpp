@@ -150,6 +150,23 @@ __attribute__((constructor)) void register_custom_ops_950() {
       }
       return out;
     });
+
+  forch::detail::GEOpRegistry::register_op<forch::op::AddArgMax950>(
+    [](const forch::detail::GEOpContext &ctx,
+      const forch::op::AddArgMax950     *op) {
+      const auto out_shape = op->shape(ctx.input_tensors);
+      const auto out_dtype =
+        forch::detail::CDtypeDesc(op->dtype(ctx.input_tensors)).type;
+      auto *out = forch_ge_create_add_argmax950(ctx.builder, ctx.inputs[0],
+        ctx.inputs[1], op->step_idx, out_shape.data(), out_shape.size(),
+        out_dtype);
+      if (out == nullptr) {
+        throw forch::exception(
+          std::string("forch-ge: forch_ge_create_add_argmax950 failed: ")
+          + forch_ge_last_error());
+      }
+      return out;
+    });
 }
 
 } // namespace

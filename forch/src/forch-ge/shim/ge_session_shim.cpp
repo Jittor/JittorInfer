@@ -1156,4 +1156,50 @@ EsCTensorHolder *forch_ge_create_qsa_sparse_attention950(EsCGraphBuilder *owner,
   return builder.GetTensorHolderFromNode(node, 0);
 }
 
+EsCTensorHolder *forch_ge_create_add_argmax950(EsCGraphBuilder *owner,
+  EsCTensorHolder *base_logits, EsCTensorHolder *bias, int64_t step_idx,
+  const int64_t *out_dims, size_t out_dim_num, C_DataType out_dtype) {
+  if (owner == nullptr || base_logits == nullptr || bias == nullptr) {
+    set_error("forch_ge_create_add_argmax950: null required input");
+    return nullptr;
+  }
+  auto                &builder  = *owner;
+  auto                 ge_graph = builder.GetGraph();
+  std::vector<int64_t> out_shape(out_dims, out_dims + out_dim_num);
+
+  auto node =
+    ge::es::CompliantNodeBuilder(ge_graph)
+      .OpType("AddArgMax950")
+      .Name(builder.GenerateNodeName("AddArgMax950").GetString())
+      .IrDefInputs({
+        {"base_logits", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"bias", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+      })
+      .IrDefOutputs({
+        {"out", ge::es::CompliantNodeBuilder::kEsIrOutputRequired, ""},
+      })
+      .IrDefAttrs({
+        {"step_idx", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Int",
+          ge::es::CreateFrom(step_idx)},
+      })
+      .InstanceOutputShape("out", out_shape)
+      .InstanceOutputDataType("out", static_cast<ge::DataType>(out_dtype))
+      .InstanceOutputFormat("out", ge::FORMAT_ND)
+      .Build();
+
+  auto link = [&](EsCTensorHolder *src, int dst_idx) -> bool {
+    auto st = ge::es::AddEdgeAndUpdatePeerDesc(
+      *ge_graph, src->GetProducer(), src->GetOutIndex(), node, dst_idx);
+    if (st != ge::GRAPH_SUCCESS) {
+      set_ge_error(st, "AddArgMax950 AddEdgeAndUpdatePeerDesc failed");
+      return false;
+    }
+    return true;
+  };
+  if (!link(base_logits, 0) || !link(bias, 1)) {
+    return nullptr;
+  }
+  return builder.GetTensorHolderFromNode(node, 0);
+}
+
 } // extern "C"

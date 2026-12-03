@@ -32,10 +32,12 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context) {
   tiling->nv        = static_cast<uint32_t>(nv);
   tiling->hd        = static_cast<uint32_t>(hd);
   tiling->qkv_dim   = qkv_dim;
-  tiling->b_slots   = static_cast<uint32_t>(b_slots);
-  tiling->block_dim = bdim;
-  tiling->scale     = scale;
-  tiling->eps       = eps;
+  tiling->b_slots       = static_cast<uint32_t>(b_slots);
+  tiling->block_dim     = bdim;
+  tiling->rep_buf_slots = static_cast<uint32_t>(
+    context->GetInputShape(5)->GetStorageShape().GetDim(2));
+  tiling->scale         = scale;
+  tiling->eps           = eps;
 
   context->SetBlockDim(bdim);
   size_t *ws = context->GetWorkspaceSizes(1);

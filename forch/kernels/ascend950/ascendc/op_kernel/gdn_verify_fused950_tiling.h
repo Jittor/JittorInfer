@@ -11,6 +11,7 @@ struct GdnVerifyFused950TilingData {
   uint32_t qkv_dim;
   uint32_t b_slots;
   uint32_t block_dim;
+  uint32_t rep_buf_slots;
   float    scale;
   float    eps;
 };

@@ -638,6 +638,251 @@ int main() {
               << " us/L (" << (us_per_layer * 48.0 / 1000.0) << " ms/48L)\n";
   }
 
+  // 9. Multi-step Lazy-Commit Accuracy test: GdnVerifyFused950 (M=8, D=8 all active,
+  //    nSub=7 tasks/core -> stresses multi-task split 2-pass prefetch & sync!)
+  {
+    constexpr int64_t B = 8, D = 8, M = 8, Nk = 16, Nv = 48, Hd = 128;
+    constexpr int64_t QkvDim = (2 * Nk + Nv) * Hd;
+    constexpr int64_t RepStride = 2 * Hd + 16;
+    const float scale = 1.0F / std::sqrt(static_cast<float>(Hd));
+    std::mt19937 rng(2027);
+    std::uniform_real_distribution<float> dist(-0.5F, 0.5F);
+    std::vector<float> nea(Nv), dtb(Nv), st(2 * B * Nv * Hd * Hd);
+    for (auto &a : nea) a = -std::exp(dist(rng));
+    for (auto &a : dtb) a = dist(rng);
+    for (auto &a : st) a = dist(rng) * 0.25F;
+    auto st_bf = to_bf16_vec(st);
+    std::vector<uint16_t> rep_zero(B * Nv * (M - 1) * RepStride, 0);
+
+    auto st_ver  = (op::load_from_buffer(reinterpret_cast<Buffer>(st_bf.data()), {2 * B, Nv, Hd, Hd}, DType::BF16) | to_device(backend)).set_name("st");
+    auto rep_ver = (op::load_from_buffer(reinterpret_cast<Buffer>(rep_zero.data()), {B, Nv, M - 1, RepStride}, DType::BF16) | to_device(backend)).set_name("rep");
+
+    auto qkv1   = op::create_input({D, QkvDim}, DType::BF16).set_name("qkv");
+    auto ba1    = op::create_input({D, 2 * Nv}, DType::BF16).set_name("ba");
+    auto nea_in = op::create_input({Nv}, DType::FP32).set_name("nea");
+    auto dtb_in = op::create_input({Nv}, DType::FP32).set_name("dtb");
+    auto st_in  = op::create_input({2 * B, Nv, Hd, Hd}, DType::BF16).set_name("st");
+    auto rep_in = op::create_input({B, Nv, M - 1, RepStride}, DType::BF16).set_name("rep");
+    auto l_in   = op::create_input({D}, DType::INT32).set_name("l");
+    auto i_in   = op::create_input({D}, DType::INT32).set_name("i");
+    auto g_dec  = backend.build(Graph({(op::gdn_decode_fused950(scale, Nk, Nv, Hd, 1e-6F)(qkv1, ba1, nea_in, dtb_in, st_in, l_in, i_in) | op::cast(DType::FP32)).set_name("out")}).set_name("ref_dec8"));
+    g_dec.compile(); g_dec.load();
+
+    auto qkv3  = op::create_input({D, M, QkvDim}, DType::BF16).set_name("qkv");
+    auto ba3   = op::create_input({D, M, 2 * Nv}, DType::BF16).set_name("ba");
+    auto is_in = op::create_input({D}, DType::INT32).set_name("is");
+    auto os_in = op::create_input({D}, DType::INT32).set_name("os");
+    auto rc_in = op::create_input({D}, DType::INT32).set_name("rc");
+    auto g_ver = backend.build(Graph({(op::gdn_verify_fused950(scale, Nk, Nv, Hd, B, 1e-6F)(qkv3, ba3, nea_in, dtb_in, st_in, rep_in, is_in, os_in, rc_in) | op::cast(DType::FP32)).set_name("out")}).set_name("ver_gdn8"));
+    g_ver.compile(); g_ver.load();
+
+    auto rd_st = backend.build(Graph({(op::create_input({2 * B, Nv, Hd, Hd}, DType::BF16).set_name("st") | op::cast(DType::FP32)).set_name("s")}).set_name("rd_gdnv8"));
+    rd_st.compile(); rd_st.load();
+
+    int32_t banks[D]    = {0, 0, 0, 0, 0, 0, 0, 0};
+    int32_t rep_lens[D] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int32_t acc_plan[4][D] = {
+      {3, 1, 5, 7, 2, 4, 6, 8},
+      {1, 6, 3, 2, 7, 5, 4, 1},
+      {7, 4, 8, 3, 1, 6, 2, 5},
+      {8, 8, 8, 8, 8, 8, 8, 8},
+    };
+    std::vector<uint16_t> ref_state_cur = st_bf;
+    float max_o = 0.0F, max_s_act = 0.0F;
+    const int64_t slot_n = Nv * Hd * Hd;
+
+    for (int step = 0; step < 4; ++step) {
+      std::vector<float> qkv(D * M * QkvDim), ba(D * M * 2 * Nv);
+      for (auto &a : qkv) a = dist(rng);
+      for (auto &a : ba) a = dist(rng);
+      auto qkv_bf = to_bf16_vec(qkv), ba_bf = to_bf16_vec(ba);
+
+      auto st_ref_step = (op::load_from_buffer(reinterpret_cast<Buffer>(ref_state_cur.data()), {2 * B, Nv, Hd, Hd}, DType::BF16) | to_device(backend)).set_name("st");
+      std::vector<int32_t> dec_lens(D, 1), dec_idx(D);
+      for (int64_t d = 0; d < D; ++d) dec_idx[d] = int32_t(d);
+      std::vector<float>   ref_out(D * M * Nv * Hd, 0.0F);
+      std::vector<std::vector<float>> ref_snaps(M);
+      for (int64_t m = 0; m < M; ++m) {
+        std::vector<uint16_t> qkv_m(D * QkvDim), ba_m(D * 2 * Nv);
+        for (int64_t d = 0; d < D; ++d) {
+          std::copy_n(&qkv_bf[(d * M + m) * QkvDim], QkvDim, &qkv_m[d * QkvDim]);
+          std::copy_n(&ba_bf[(d * M + m) * 2 * Nv], 2 * Nv, &ba_m[d * 2 * Nv]);
+        }
+        auto rr = g_dec.run({
+          op::load_from_buffer(reinterpret_cast<Buffer>(qkv_m.data()), {D, QkvDim}, DType::BF16).set_name("qkv"),
+          op::load_from_buffer(reinterpret_cast<Buffer>(ba_m.data()), {D, 2 * Nv}, DType::BF16).set_name("ba"),
+          op::load_from_vector(std::vector<float>(nea), {Nv}).set_name("nea"),
+          op::load_from_vector(std::vector<float>(dtb), {Nv}).set_name("dtb"),
+          st_ref_step,
+          op::load_from_vector(std::vector<int32_t>(dec_lens), {D}).set_name("l"),
+          op::load_from_vector(std::vector<int32_t>(dec_idx), {D}).set_name("i"),
+        });
+        const auto *ro = reinterpret_cast<const float *>(rr.get("out").get_data());
+        for (int64_t d = 0; d < D; ++d)
+          std::copy_n(&ro[d * Nv * Hd], Nv * Hd, &ref_out[(d * M + m) * Nv * Hd]);
+        auto sr = rd_st.run({st_ref_step});
+        const auto *sp = reinterpret_cast<const float *>(sr.get("s").get_data());
+        ref_snaps[m].assign(sp, sp + 2 * B * slot_n);
+      }
+
+      std::vector<int32_t> in_slots(D), out_slots(D), rep_cnts(D);
+      for (int64_t d = 0; d < D; ++d) {
+        in_slots[d]  = banks[d] * int32_t(B) + int32_t(d);
+        out_slots[d] = (1 - banks[d]) * int32_t(B) + int32_t(d);
+        rep_cnts[d]  = rep_lens[d];
+      }
+      auto vr = g_ver.run({
+        op::load_from_buffer(reinterpret_cast<Buffer>(qkv_bf.data()), {D, M, QkvDim}, DType::BF16).set_name("qkv"),
+        op::load_from_buffer(reinterpret_cast<Buffer>(ba_bf.data()), {D, M, 2 * Nv}, DType::BF16).set_name("ba"),
+        op::load_from_vector(std::vector<float>(nea), {Nv}).set_name("nea"),
+        op::load_from_vector(std::vector<float>(dtb), {Nv}).set_name("dtb"),
+        st_ver,
+        rep_ver,
+        op::load_from_vector(std::vector<int32_t>(in_slots), {D}).set_name("is"),
+        op::load_from_vector(std::vector<int32_t>(out_slots), {D}).set_name("os"),
+        op::load_from_vector(std::vector<int32_t>(rep_cnts), {D}).set_name("rc"),
+      });
+      auto sv = rd_st.run({st_ver});
+      const auto *vo = reinterpret_cast<const float *>(vr.get("out").get_data());
+      const auto *vs = reinterpret_cast<const float *>(sv.get("s").get_data());
+      for (int64_t i = 0; i < D * M * Nv * Hd; ++i)
+        max_o = std::max(max_o, std::fabs(vo[i] - ref_out[i]));
+      for (int64_t d = 0; d < D; ++d) {
+        int64_t ref_sl = d, ver_sl = out_slots[d];
+        for (int64_t j = 0; j < slot_n; ++j)
+          max_s_act = std::max(max_s_act, std::fabs(vs[ver_sl * slot_n + j] - ref_snaps[M - 1][ref_sl * slot_n + j]));
+      }
+
+      for (int64_t d = 0; d < D; ++d) {
+        const int a = acc_plan[step][d];
+        std::vector<float> sl_f32(&ref_snaps[a - 1][d * slot_n], &ref_snaps[a - 1][(d + 1) * slot_n]);
+        auto sl_bf = to_bf16_vec(sl_f32);
+        std::copy_n(sl_bf.data(), slot_n, &ref_state_cur[d * slot_n]);
+        if (a == M) {
+          banks[d] ^= 1;
+          rep_lens[d] = 0;
+        } else {
+          rep_lens[d] = a;
+        }
+      }
+    }
+    std::cout << "[GdnVerifyFused950 Lazy-Commit 4-Step M=8 D=8] max_out_err=" << max_o
+              << " max_final_state_err=" << max_s_act << "\n";
+    if (max_o > 0.025F || max_s_act > 0.025F) {
+      std::cerr << "FAIL: GdnVerifyFused950 M=8 D=8 accuracy mismatch!\n";
+      std::_Exit(1);
+    }
+  }
+
+  // 10. Speed benchmark: GdnVerifyFused950 Lazy-Commit (M=8) at D=1, 8, 32, 64 (DSpark2 ~25% r=0, 75% r=1..7)
+  for (int64_t D : {int64_t{1}, int64_t{8}, int64_t{32}, int64_t{64}}) {
+    constexpr int64_t B = 64, M = 8, Nk = 16, Nv = 48, Hd = 128, L = 8;
+    constexpr int64_t QkvDim = (2 * Nk + Nv) * Hd;
+    constexpr int64_t RepStride = 2 * Hd + 16;
+    const float scale = 1.0F / std::sqrt(static_cast<float>(Hd));
+    auto qkv_in = op::create_input({D, M, QkvDim}, DType::BF16).set_name("qkv");
+    auto ba_in  = op::create_input({D, M, 2 * Nv}, DType::BF16).set_name("ba");
+    auto nea_in = op::create_input({Nv}, DType::FP32).set_name("nea");
+    auto dtb_in = op::create_input({Nv}, DType::FP32).set_name("dtb");
+    auto st_in  = op::create_input({2 * B, Nv, Hd, Hd}, DType::BF16).set_name("st");
+    auto rep_in = op::create_input({B, Nv, M - 1, RepStride}, DType::BF16).set_name("rep");
+    auto is_in  = op::create_input({D}, DType::INT32).set_name("is");
+    auto os_in  = op::create_input({D}, DType::INT32).set_name("os");
+    auto rc_in  = op::create_input({D}, DType::INT32).set_name("rc");
+    std::optional<Tensor> acc;
+    for (int64_t k = 0; k < L; ++k) {
+      auto o = op::gdn_verify_fused950(scale, Nk, Nv, Hd, B, 1e-6F)(
+        qkv_in, ba_in, nea_in, dtb_in, st_in, rep_in, is_in, os_in, rc_in);
+      auto s1 = o | op::slice({op::Slice::Interval{0, 1}, op::Slice::Interval{0, 1}, op::Slice::Interval{0, 1}, op::Slice::Interval{0, 1}});
+      acc = acc ? op::add(*acc, s1) : s1;
+    }
+    auto g = backend.build(Graph({acc->set_name("s1")}).set_name("bench_gdnv8_" + std::to_string(D)));
+    g.compile(); g.load();
+    std::vector<uint8_t> z_qkv(D * M * QkvDim * 2, 0), z_ba(D * M * 2 * Nv * 2, 0),
+      z_st(2 * B * Nv * Hd * Hd * 2, 0), z_rep(B * Nv * (M - 1) * RepStride * 2, 0);
+    std::vector<float> z_f(Nv, -0.1F);
+    std::vector<int32_t> is_v(D), os_v(D), rc_v(D);
+    for (int64_t j = 0; j < D; ++j) {
+      is_v[j] = int32_t(j);
+      os_v[j] = int32_t(B + j);
+      rc_v[j] = (j % 4 == 0) ? 0 : int32_t(1 + (j % 7));
+    }
+    TensorList ins{
+      (op::load_from_buffer(z_qkv.data(), {D, M, QkvDim}, DType::BF16) | to_device(backend)).set_name("qkv"),
+      (op::load_from_buffer(z_ba.data(), {D, M, 2 * Nv}, DType::BF16) | to_device(backend)).set_name("ba"),
+      (op::load_from_vector(std::vector<float>(z_f), {Nv}) | to_device(backend)).set_name("nea"),
+      (op::load_from_vector(std::vector<float>(z_f), {Nv}) | to_device(backend)).set_name("dtb"),
+      (op::load_from_buffer(z_st.data(), {2 * B, Nv, Hd, Hd}, DType::BF16) | to_device(backend)).set_name("st"),
+      (op::load_from_buffer(z_rep.data(), {B, Nv, M - 1, RepStride}, DType::BF16) | to_device(backend)).set_name("rep"),
+      (op::load_from_vector(std::vector<int32_t>(is_v), {D}) | to_device(backend)).set_name("is"),
+      (op::load_from_vector(std::vector<int32_t>(os_v), {D}) | to_device(backend)).set_name("os"),
+      (op::load_from_vector(std::vector<int32_t>(rc_v), {D}) | to_device(backend)).set_name("rc"),
+    };
+    for (int w = 0; w < 3; ++w) g.run(ins);
+    int iters = 15;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int w = 0; w < iters; ++w) g.run(ins);
+    double us_per_layer = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / (iters * L);
+    std::cout << "[Bench GdnVerifyFused950 Lazy(25/75) M=8 D=" << D << "] " << us_per_layer
+              << " us/L (" << (us_per_layer * 48.0 / 1000.0) << " ms/48L)\n";
+  }
+
+  // 11. Accuracy & Speed test: AddArgMax950 (DSpark2 fused Slice+Add+ArgMax)
+  for (int64_t D : {int64_t{1}, int64_t{8}, int64_t{16}, int64_t{32}, int64_t{64}}) {
+    constexpr int64_t G = 7, V = 248320, StepIdx = 3;
+    auto base_in = op::create_input({G, D, V}, DType::BF16).set_name("base");
+    auto bias_in = op::create_input({D, V}, DType::BF16).set_name("bias");
+    auto out_t   = op::add_argmax950(StepIdx)(base_in, bias_in).set_name("idx");
+    auto g = backend.build(Graph({out_t}).set_name("test_aam_" + std::to_string(D)));
+    g.compile(); g.load();
+
+    std::mt19937 rng(950 + int(D));
+    std::uniform_real_distribution<float> dist(-3.0F, 3.0F);
+    std::vector<uint16_t> base_bf(G * D * V, 0), bias_bf(D * V, 0);
+    auto f2bf = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t((u + 0x7FFFU + ((u >> 16U) & 1U)) >> 16U); };
+    auto bf2f = [](uint16_t b) { uint32_t u = uint32_t(b) << 16U; float f; std::memcpy(&f, &u, 4); return f; };
+    std::vector<int64_t> ref_idx(D, 0);
+    for (int64_t d = 0; d < D; ++d) {
+      float best = -1e30F;
+      int64_t bi = 0;
+      for (int64_t v = 0; v < V; ++v) {
+        uint16_t a = f2bf(dist(rng)), b = f2bf(dist(rng));
+        base_bf[(StepIdx * D + d) * V + v] = a;
+        bias_bf[d * V + v]                 = b;
+        float s = bf2f(a) + bf2f(b);
+        if (s > best) { best = s; bi = v; }
+      }
+      ref_idx[d] = bi;
+    }
+    auto base_dev = (op::load_from_buffer(reinterpret_cast<Buffer>(base_bf.data()), {G, D, V}, DType::BF16) | to_device(backend)).set_name("base");
+    auto bias_dev = (op::load_from_buffer(reinterpret_cast<Buffer>(bias_bf.data()), {D, V}, DType::BF16) | to_device(backend)).set_name("bias");
+    TensorList aam_ins{base_dev, bias_dev};
+    auto res = g.run(aam_ins);
+    const auto *got = reinterpret_cast<const int64_t *>(res.get("idx").get_data());
+    for (int64_t d = 0; d < D; ++d) {
+      if (got[d] != ref_idx[d]) {
+        std::cerr << "FAIL: AddArgMax950 D=" << D << " row=" << d
+                  << " got=" << got[d] << " ref=" << ref_idx[d] << "\n";
+        std::_Exit(1);
+      }
+    }
+    // Speed benchmark (7 consecutive steps chained in one graph)
+    std::optional<Tensor> acc;
+    for (int64_t s = 0; s < G; ++s) {
+      auto o = op::add_argmax950(s)(base_in, bias_in);
+      acc = acc ? op::add(*acc, o) : o;
+    }
+    auto gb = backend.build(Graph({acc->set_name("sum")}).set_name("bench_aam_" + std::to_string(D)));
+    gb.compile(); gb.load();
+    for (int w = 0; w < 5; ++w) gb.run(aam_ins);
+    int iters = 30;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int w = 0; w < iters; ++w) gb.run(aam_ins);
+    double us_7 = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
+    std::cout << "[AddArgMax950 D=" << D << " V=" << V << "] EXACT MATCH | 7 steps=" << us_7
+              << " us (" << (us_7 / G) << " us/step)\n";
+  }
+
   std::cout << "ALL CUSTOM ASCEND 950 OP TESTS PASSED!\n";
   std::_Exit(0);
 }

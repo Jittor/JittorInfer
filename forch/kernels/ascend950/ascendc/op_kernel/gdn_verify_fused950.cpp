@@ -1090,19 +1090,20 @@ __aicore__ inline void aic_issue_prefetch(bool paired, uint32_t kIdx,
 
 __aicore__ inline void aic_exec_m1(__cbuf__ bfloat16_t *s_l1,
   __cbuf__ bfloat16_t *x_l1, __ca__ bfloat16_t *l0a, __cb__ bfloat16_t *l0b,
-  __cc__ float *y_l0c, __ubuf__ float *y_ub, uint32_t sub, bool sFromGm) {
+  __cc__ float *y_l0c, __ubuf__ float *y_ub, uint32_t sub, bool waitSFromGm,
+  bool notifySFree) {
   const uint64_t sOff = static_cast<uint64_t>(sub) * kSyncSubOff;
   const event_t  evS  = (sub == 0U) ? EVENT_ID0 : EVENT_ID1;
 
   asc_sync_intra_wait(PIPE_MTE1, kSyncM1Req + sOff);
-  if (sFromGm) {
+  if (waitSFromGm) {
     asc_sync_wait(PIPE_MTE2, PIPE_MTE1, evS);
   }
   asc_sync_wait(PIPE_M, PIPE_MTE1, EVENT_ID0);
   asc_copy_l12l0a(l0a, x_l1, 0, 0, 1, 8, 1, 1);
   asc_copy_l12l0b(l0b, s_l1, 0, 0, 8, 8, 8, 8);
   asc_sync_notify(PIPE_MTE1, PIPE_M, EVENT_ID0);
-  if (sFromGm) {
+  if (notifySFree) {
     asc_sync_notify(PIPE_MTE1, PIPE_MTE2, evS);
   }
 
@@ -1184,11 +1185,11 @@ __aicore__ inline bool aiv_prefetch_iter(bool paired, uint32_t kIdx,
 template <uint32_t R>
 __aicore__ inline void aiv_exec_m4_fast(
   uint32_t d, uint32_t hv, uint32_t inSlot, uint32_t outSlot, uint32_t sid,
-  uint32_t nv, uint32_t repMax, uint32_t rowBytes, uint64_t outStrideBytes,
-  int32_t curBuf, bool hasCur, bool &sOutBusy, bool &repOutBusy,
-  bool *bufBusy, bool *bufVBusy, uint32_t &dirtyXRows, uint32_t &dirtyDelRow,
-  const float *allDec, const float *allBet, const float *decTask,
-  const float *betTask, __ubuf__ bfloat16_t *curS0, __ubuf__ bfloat16_t *sOutUb,
+  uint32_t nv, uint32_t repMax, uint32_t repBufSlots, uint32_t rowBytes,
+  uint64_t outStrideBytes, int32_t curBuf, bool hasCur, bool &sOutBusy,
+  bool &repOutBusy, bool *bufBusy, bool *bufVBusy, uint32_t &dirtyXRows,
+  uint32_t &dirtyDelRow, const float *allDec, const float *allBet,
+  const float *decTask, const float *betTask, __ubuf__ bfloat16_t *curS0, __ubuf__ bfloat16_t *sOutUb,
   __ubuf__ float *dsUb, __ubuf__ float *yUb, __ubuf__ bfloat16_t *xBf,
   __ubuf__ bfloat16_t *delBf, __ubuf__ bfloat16_t *ktBf,
   __ubuf__ bfloat16_t *del2Bf, __ubuf__ bfloat16_t *kt2Bf,
@@ -1272,7 +1273,7 @@ __aicore__ inline void aiv_exec_m4_fast(
     reinterpret_cast<__ubuf__ uint8_t *>(oBfUb), 4U, rowBytes,
     static_cast<asc_store_l2_cache_mode>(0), outStrideBytes, rowBytes);
   const uint64_t repBase =
-    (static_cast<uint64_t>(sid) * nv + hv) * repMax * REP_STRIDE;
+    (static_cast<uint64_t>(sid) * nv + hv) * repBufSlots * REP_STRIDE;
   asc_copy_ub2gm(replayGm + repBase, repOutUb,
     repMax * REP_STRIDE * sizeof(bfloat16_t));
   asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID7);
@@ -1344,8 +1345,9 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
   const uint32_t bdim    = td.block_dim;
   const float    scale   = td.scale;
   const float    eps     = td.eps;
-  const uint32_t gqa     = nv / nk;
-  const uint32_t repMax  = (M > 1U) ? (M - 1U) : 1U;
+  const uint32_t gqa         = nv / nk;
+  const uint32_t repMax      = (M > 1U) ? (M - 1U) : 1U;
+  const uint32_t repBufSlots = (td.rep_buf_slots > 0U) ? td.rep_buf_slots : repMax;
 
   const uint32_t aicId = static_cast<uint32_t>(get_block_idx());
   if (aicId >= bdim) {
@@ -1478,7 +1480,7 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
       const bool split1 = valid1 && (r1 > 0U) && (r1 + M > MAX_T);
 
       if (valid0) {
-        aic_exec_m1(s_l1[0], x_l1[0], l0a, l0b, y_l0c, y_ub, 0U, true);
+        aic_exec_m1(s_l1[0], x_l1[0], l0a, l0b, y_l0c, y_ub, 0U, true, !split0);
         if (!split0) {
           aic_issue_prefetch(paired, k + 1U, 0U, n0, taskStart, mid, gqa, nk, D, nv,
             inSlotArr, inSlotGm, repCntArr, repCntGm, s_l1[0], stateGm);
@@ -1489,7 +1491,7 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
       }
 
       if (valid1) {
-        aic_exec_m1(s_l1[1], x_l1[1], l0a, l0b, y_l0c, y_ub, 1U, true);
+        aic_exec_m1(s_l1[1], x_l1[1], l0a, l0b, y_l0c, y_ub, 1U, true, !split1);
         if (!split1) {
           aic_issue_prefetch(paired, k + 1U, 1U, n1, taskStart, mid, gqa, nk, D, nv,
             inSlotArr, inSlotGm, repCntArr, repCntGm, s_l1[1], stateGm);
@@ -1514,16 +1516,20 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
       }
 
       if (split0) {
-        aic_exec_m1(s_l1[0], x_l1[0], l0a, l0b, y_l0c, y_ub, 0U, false);
-        aic_exec_m2(del_l1[0], kt_l1[0], l0a, l0b, ds_l0c, ds_ub, 0U, true, false, kSyncM2aDone);
+        aic_exec_m1(s_l1[0], x_l1[0], l0a, l0b, y_l0c, y_ub, 0U, false, true);
         aic_issue_prefetch(paired, k + 1U, 0U, n0, taskStart, mid, gqa, nk, D, nv,
           inSlotArr, inSlotGm, repCntArr, repCntGm, s_l1[0], stateGm);
       }
       if (split1) {
-        aic_exec_m1(s_l1[1], x_l1[1], l0a, l0b, y_l0c, y_ub, 1U, false);
-        aic_exec_m2(del_l1[1], kt_l1[1], l0a, l0b, ds_l0c, ds_ub, 1U, true, false, kSyncM2aDone);
+        aic_exec_m1(s_l1[1], x_l1[1], l0a, l0b, y_l0c, y_ub, 1U, false, true);
         aic_issue_prefetch(paired, k + 1U, 1U, n1, taskStart, mid, gqa, nk, D, nv,
           inSlotArr, inSlotGm, repCntArr, repCntGm, s_l1[1], stateGm);
+      }
+      if (split0) {
+        aic_exec_m2(del_l1[0], kt_l1[0], l0a, l0b, ds_l0c, ds_ub, 0U, true, false, kSyncM2aDone);
+      }
+      if (split1) {
+        aic_exec_m2(del_l1[1], kt_l1[1], l0a, l0b, ds_l0c, ds_ub, 1U, true, false, kSyncM2aDone);
       }
     }
 
@@ -1730,7 +1736,7 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
 
       if (repCnt > 0U) {
         const uint64_t repBase =
-          (static_cast<uint64_t>(sid) * nv + hv) * repMax * REP_STRIDE;
+          (static_cast<uint64_t>(sid) * nv + hv) * repBufSlots * REP_STRIDE;
         asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t *>(repInUb),
           reinterpret_cast<__gm__ uint8_t *>(replayGm + repBase), 1,
           static_cast<uint32_t>(repCnt * REP_STRIDE * sizeof(bfloat16_t)), 0, 0,
@@ -1847,7 +1853,7 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
         }
 
         if (repCnt == 0U) {
-          aiv_exec_m4_fast<0U>(d, hv, inSlot, outSlot, sid, nv, repMax,
+          aiv_exec_m4_fast<0U>(d, hv, inSlot, outSlot, sid, nv, repMax, repBufSlots,
             rowBytes, outStrideBytes, curBuf, hasCur, sOutBusy, repOutBusy,
             bufBusy, bufVBusy, dirtyXRows, dirtyDelRow, allDec, allBet, decTask, betTask,
             curS0, sOutUb, dsUb, yUb, xBf, delBf, ktBf, del2Bf, kt2Bf, qUb, kUb,
@@ -1855,7 +1861,7 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
             rCommitUb, rVerUb, kkDotUb, x_l1, del_l1, kt_l1, del2_l1, kt2_l1,
             stateGm, replayGm, outGm);
         } else if (repCnt == 1U) {
-          aiv_exec_m4_fast<1U>(d, hv, inSlot, outSlot, sid, nv, repMax,
+          aiv_exec_m4_fast<1U>(d, hv, inSlot, outSlot, sid, nv, repMax, repBufSlots,
             rowBytes, outStrideBytes, curBuf, hasCur, sOutBusy, repOutBusy,
             bufBusy, bufVBusy, dirtyXRows, dirtyDelRow, allDec, allBet, decTask, betTask,
             curS0, sOutUb, dsUb, yUb, xBf, delBf, ktBf, del2Bf, kt2Bf, qUb, kUb,
@@ -1863,7 +1869,7 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
             rCommitUb, rVerUb, kkDotUb, x_l1, del_l1, kt_l1, del2_l1, kt2_l1,
             stateGm, replayGm, outGm);
         } else if (repCnt == 2U) {
-          aiv_exec_m4_fast<2U>(d, hv, inSlot, outSlot, sid, nv, repMax,
+          aiv_exec_m4_fast<2U>(d, hv, inSlot, outSlot, sid, nv, repMax, repBufSlots,
             rowBytes, outStrideBytes, curBuf, hasCur, sOutBusy, repOutBusy,
             bufBusy, bufVBusy, dirtyXRows, dirtyDelRow, allDec, allBet, decTask, betTask,
             curS0, sOutUb, dsUb, yUb, xBf, delBf, ktBf, del2Bf, kt2Bf, qUb, kUb,
@@ -1871,7 +1877,7 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
             rCommitUb, rVerUb, kkDotUb, x_l1, del_l1, kt_l1, del2_l1, kt2_l1,
             stateGm, replayGm, outGm);
         } else {
-          aiv_exec_m4_fast<3U>(d, hv, inSlot, outSlot, sid, nv, repMax,
+          aiv_exec_m4_fast<3U>(d, hv, inSlot, outSlot, sid, nv, repMax, repBufSlots,
             rowBytes, outStrideBytes, curBuf, hasCur, sOutBusy, repOutBusy,
             bufBusy, bufVBusy, dirtyXRows, dirtyDelRow, allDec, allBet, decTask, betTask,
             curS0, sOutUb, dsUb, yUb, xBf, delBf, ktBf, del2Bf, kt2Bf, qUb, kUb,
@@ -1980,7 +1986,7 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
           asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID2);
           asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID2);
           const uint64_t repBase =
-            (static_cast<uint64_t>(sid) * nv + hv) * repMax * REP_STRIDE;
+            (static_cast<uint64_t>(sid) * nv + hv) * repBufSlots * REP_STRIDE;
           asc_copy_ub2gm(replayGm + repBase, repOutUb,
             repMax * REP_STRIDE * sizeof(bfloat16_t));
           asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID7);
@@ -2099,7 +2105,7 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
           asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID2);
           asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID2);
           const uint64_t repBase =
-            (static_cast<uint64_t>(sid) * nv + hv) * repMax * REP_STRIDE;
+            (static_cast<uint64_t>(sid) * nv + hv) * repBufSlots * REP_STRIDE;
           asc_copy_ub2gm(replayGm + repBase, repOutUb,
             repMax * REP_STRIDE * sizeof(bfloat16_t));
           asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID7);
@@ -2107,21 +2113,7 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
           repOutBusy = true;
         }
 
-        if (hasCur) {
-          asc_sync_wait(PIPE_MTE2, PIPE_V, (curBuf == 0) ? EVENT_ID2 : EVENT_ID3);
-        }
-        if (sOutBusy) {
-          asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID4);
-          sOutBusy = false;
-        }
-        asc_sync_intra_wait(PIPE_V, kSyncM2aDone);
-        vf_update_state_128x128(sOutUb, curS0, dsUb, gRep);
-        asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID3);
-        asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID3);
-        const uint64_t inBase = (static_cast<uint64_t>(inSlot) * nv + hv) * HEAD_N;
-        asc_copy_ub2gm(stateGm + inBase, sOutUb, HEAD_N * sizeof(bfloat16_t));
-
-        // Pass 2: Verify M steps
+        // Hidden behind AIC Pass 1 M2: compute Pass 2 dot + WY + build_wy + x_l1!
         vf_dot_general(kkDotUb, qkDotUb, kUb, qUb, 0U, M, true);
         asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
         asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
@@ -2138,9 +2130,26 @@ extern "C" __global__ __aicore__ void gdn_verify_fused950(GM_ADDR mixed_qkv,
         dirtyXRows = M;
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
         asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        aiv_copy_128x128_ub2l1(s_l1, sOutUb);
         aiv_copy_16x128_ub2l1(x_l1, xBf);
+
+        // Now collect Pass 1 M2 result -> S_commit -> s_l1 -> kick off Pass 2 M1 immediately!
+        if (hasCur) {
+          asc_sync_wait(PIPE_MTE2, PIPE_V, (curBuf == 0) ? EVENT_ID2 : EVENT_ID3);
+        }
+        if (sOutBusy) {
+          asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID4);
+          sOutBusy = false;
+        }
+        asc_sync_intra_wait(PIPE_V, kSyncM2aDone);
+        vf_update_state_128x128(sOutUb, curS0, dsUb, gRep);
+        asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID3);
+        asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID3);
+        aiv_copy_128x128_ub2l1(s_l1, sOutUb);
         asc_sync_intra_arrive(PIPE_MTE3, kSyncM1Req);
+
+        // Hidden behind AIC Pass 2 M1: write committed state S_commit to GM!
+        const uint64_t inBase = (static_cast<uint64_t>(inSlot) * nv + hv) * HEAD_N;
+        asc_copy_ub2gm(stateGm + inBase, sOutUb, HEAD_N * sizeof(bfloat16_t));
 
         asc_sync_intra_wait(PIPE_V, kSyncM1Done);
         if (dirtyDelRow > M) {

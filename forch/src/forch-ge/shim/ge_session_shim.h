@@ -224,6 +224,11 @@ struct EsCTensorHolder *forch_ge_create_qsa_sparse_attention950(
   struct EsCTensorHolder *slots, float softmax_scale, const int64_t *out_dims,
   size_t out_dim_num, C_DataType out_dtype);
 
+struct EsCTensorHolder *forch_ge_create_add_argmax950(
+  struct EsCGraphBuilder *owner, struct EsCTensorHolder *base_logits,
+  struct EsCTensorHolder *bias, int64_t step_idx, const int64_t *out_dims,
+  size_t out_dim_num, C_DataType out_dtype);
+
 forch_ge_swiglu_gq_output_t forch_ge_create_swiglu_mx_quant(
   struct EsCGraphBuilder *owner, struct EsCTensorHolder *x, int64_t activate_dim,
   bool activate_left, int64_t swiglu_mode, float clamp_limit, float glu_alpha,
