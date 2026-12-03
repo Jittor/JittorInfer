@@ -23,7 +23,8 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context) {
   const uint32_t M       = static_cast<uint32_t>(s.GetDim(1));
   const uint32_t qkv_dim = static_cast<uint32_t>(s.GetDim(2));
   const uint32_t total   = D * static_cast<uint32_t>(nv);
-  const uint32_t bdim    = std::max<uint32_t>(1U, std::min<uint32_t>(total, 56U));
+  // MIX_AIC_1_2: launch up to 28 AI Core blocks (each pairs 1 AIC Cube + 2 AIV).
+  const uint32_t bdim    = std::max<uint32_t>(1U, std::min<uint32_t>(total, 28U));
 
   tiling->D         = D;
   tiling->M         = M;
@@ -93,12 +94,22 @@ public:
       .DataType({ge::DT_BF16})
       .Format({ge::FORMAT_ND})
       .UnknownShapeFormat({ge::FORMAT_ND});
+    this->Input("replay_buf")
+      .ParamType(REQUIRED)
+      .DataType({ge::DT_BF16})
+      .Format({ge::FORMAT_ND})
+      .UnknownShapeFormat({ge::FORMAT_ND});
     this->Input("in_slots")
       .ParamType(REQUIRED)
       .DataType({ge::DT_INT32})
       .Format({ge::FORMAT_ND})
       .UnknownShapeFormat({ge::FORMAT_ND});
-    this->Input("out_sids")
+    this->Input("out_slots")
+      .ParamType(REQUIRED)
+      .DataType({ge::DT_INT32})
+      .Format({ge::FORMAT_ND})
+      .UnknownShapeFormat({ge::FORMAT_ND});
+    this->Input("replay_counts")
       .ParamType(REQUIRED)
       .DataType({ge::DT_INT32})
       .Format({ge::FORMAT_ND})

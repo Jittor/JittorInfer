@@ -122,12 +122,30 @@ __attribute__((constructor)) void register_custom_ops_950() {
         forch::detail::CDtypeDesc(op->dtype(ctx.input_tensors)).type;
       auto *out = forch_ge_create_gdn_verify_fused950(ctx.builder,
         ctx.inputs[0], ctx.inputs[1], ctx.inputs[2], ctx.inputs[3],
-        ctx.inputs[4], ctx.inputs[5], ctx.inputs[6], op->scale, op->nk, op->nv,
-        op->head_dim, op->b_slots, op->eps, out_shape.data(), out_shape.size(),
-        out_dtype);
+        ctx.inputs[4], ctx.inputs[5], ctx.inputs[6], ctx.inputs[7],
+        ctx.inputs[8], op->scale, op->nk, op->nv, op->head_dim, op->b_slots,
+        op->eps, out_shape.data(), out_shape.size(), out_dtype);
       if (out == nullptr) {
         throw forch::exception(
           std::string("forch-ge: forch_ge_create_gdn_verify_fused950 failed: ")
+          + forch_ge_last_error());
+      }
+      return out;
+    });
+
+  forch::detail::GEOpRegistry::register_op<forch::op::QsaSparseAttention950>(
+    [](const forch::detail::GEOpContext     &ctx,
+      const forch::op::QsaSparseAttention950 *op) {
+      const auto out_shape = op->shape(ctx.input_tensors);
+      const auto out_dtype =
+        forch::detail::CDtypeDesc(op->dtype(ctx.input_tensors)).type;
+      auto *out = forch_ge_create_qsa_sparse_attention950(ctx.builder,
+        ctx.inputs[0], ctx.inputs[1], ctx.inputs[2], ctx.inputs[3],
+        op->softmax_scale, out_shape.data(), out_shape.size(), out_dtype);
+      if (out == nullptr) {
+        throw forch::exception(
+          std::string(
+            "forch-ge: forch_ge_create_qsa_sparse_attention950 failed: ")
           + forch_ge_last_error());
       }
       return out;

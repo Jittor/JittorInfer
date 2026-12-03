@@ -265,9 +265,13 @@ struct Qwen35Attention : public forch::nn::Module {
     qkv_proj.load(loader, prefix);
   }
 
-  template <typename BackendT> void convert_to_mxfp8(BackendT &backend) {
-    qkv_proj.convert_to_mxfp8(backend);
-    o_proj->convert_to_mxfp8(backend);
+  template <typename BackendT>
+  void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
+    qkv_proj.convert_to_mxfp8(backend, include_bf16);
+    if (o_proj->is_fp8())
+      o_proj->convert_to_mxfp8(backend);
+    else if (include_bf16)
+      o_proj->convert_bf16_to_mxfp8(backend);
   }
 
   // partial RoPE：head 末轴前 rotary_dim 维旋转，其余透传（qwen3 双路径结构）
@@ -397,6 +401,7 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
   bool                         is_mxfp8_ = false;
   std::optional<forch::Tensor> merged_qkvz_fp8_w_;
   std::optional<forch::Tensor> merged_qkvz_fp8_s_;
+  std::optional<forch::Tensor> merged_qkvz_bf16_w_;
   std::optional<forch::Tensor> merged_ba_w_;
   std::optional<forch::Tensor> conv1d_weight_kc_;
   std::optional<forch::Tensor> neg_exp_a_log_;
@@ -406,7 +411,8 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
     return is_mxfp8_;
   }
 
-  template <typename BackendT> void convert_to_mxfp8(BackendT &backend) {
+  template <typename BackendT>
+  void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
     if (merged_qkvz_fp8_w_ && merged_qkvz_fp8_s_ && !is_mxfp8_) {
       auto [w_mx, s_mx] = backend.upload_mxfp8_from_block128(
         *merged_qkvz_fp8_w_, *merged_qkvz_fp8_s_);
@@ -419,9 +425,22 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
       in_proj_qkv->convert_to_mxfp8(backend);
       in_proj_z->convert_to_mxfp8(backend);
       is_mxfp8_ = true;
+    } else if (include_bf16 && merged_qkvz_bf16_w_ && !is_mxfp8_
+      && merged_qkvz_bf16_w_->dtype() == forch::DType::BF16
+      && merged_qkvz_bf16_w_->shape().size() == 2
+      && merged_qkvz_bf16_w_->shape()[1] % 64 == 0) {
+      auto [w_mx, s_mx]  = backend.upload_mxfp8_from_bf16(*merged_qkvz_bf16_w_);
+      merged_qkvz_fp8_w_ = std::move(w_mx);
+      merged_qkvz_fp8_s_ = std::move(s_mx);
+      merged_qkvz_bf16_w_.reset();
+      is_mxfp8_ = true;
     }
+    // Keep merged_ba_w_ (in_proj_b/a) in exact BF16 per checkpoint modules_to_not_convert:
+    // GDN decay g = -exp(A_log) * softplus(a + dt_bias) is exponentially sensitive to quantization.
     if (out_proj->is_fp8()) {
       out_proj->convert_to_mxfp8(backend);
+    } else if (include_bf16) {
+      out_proj->convert_bf16_to_mxfp8(backend);
     }
   }
 
@@ -559,13 +578,18 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
             forch::DType::BF16));
       }
     }
-    // Zero-copy dim-0 merge of FP8 in_proj_qkv + in_proj_z into one matmul.
+    // Zero-copy dim-0 merge of FP8 or BF16 in_proj_qkv + in_proj_z into one matmul.
     if (in_proj_qkv->is_fp8() && in_proj_z->is_fp8()
       && !in_proj_qkv->has_bias() && !in_proj_z->has_bias()) {
       merged_qkvz_fp8_w_ = forch::op::concat_consts_dim0(
         {in_proj_qkv->raw_weight(), in_proj_z->weight()});
       merged_qkvz_fp8_s_ = forch::op::concat_consts_dim0(
         {in_proj_qkv->fp8_scale_inv(), in_proj_z->fp8_scale_inv()});
+    } else if (!in_proj_qkv->is_fp8() && !in_proj_z->is_fp8()
+      && !in_proj_qkv->has_bias() && !in_proj_z->has_bias()
+      && in_proj_qkv->raw_weight().dtype() == in_proj_z->weight().dtype()) {
+      merged_qkvz_bf16_w_ = forch::op::concat_consts_dim0(
+        {in_proj_qkv->raw_weight(), in_proj_z->weight()});
     }
     // Zero-copy dim-0 merge of BF16 in_proj_b + in_proj_a into one matmul.
     if (!in_proj_b->is_fp8() && !in_proj_a->is_fp8() && !in_proj_b->has_bias()
@@ -646,6 +670,7 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
     const cache::GDNInputs &in, bool fused) {
     auto rows = hidden_states.shape()[0];
 
+    std::optional<forch::Tensor> ba_merged;
     auto [qkv_mixed, z_raw] = (merged_qkvz_fp8_w_ && merged_qkvz_fp8_s_)
       ? [&]() -> std::pair<forch::Tensor, forch::Tensor> {
           auto qx   = is_mxfp8_
@@ -664,20 +689,37 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
           return {in_proj_qkv->forward_prequant(qx),
             in_proj_z->forward_prequant(qx)};
         }()
+      : merged_qkvz_bf16_w_
+      ? [&]() -> std::pair<forch::Tensor, forch::Tensor> {
+          auto qkvz  = forch::op::mat_mul(false, true)(
+            hidden_states, *merged_qkvz_bf16_w_);
+          auto parts = forch::op::split_v(qkvz, {conv_channels, value_dim}, -1);
+          return {std::move(parts[0]), std::move(parts[1])};
+        }()
       : std::pair<forch::Tensor, forch::Tensor>{
           in_proj_qkv->forward(hidden_states),
           in_proj_z->forward(hidden_states)};
-    auto z = z_raw | forch::op::reshape({rows, num_v_heads, head_v_dim});
-    std::optional<forch::Tensor> ba_merged;
-    if (merged_ba_w_) {
+    if (!ba_merged && merged_ba_w_) {
       ba_merged = forch::op::mat_mul(false, true)(hidden_states, *merged_ba_w_);
     }
+    return forward_after_proj(std::move(qkv_mixed), std::move(z_raw),
+      std::move(ba_merged), &hidden_states, rows, hidden_states.dtype(), cache,
+      in, fused);
+  }
+
+  forch::Tensor forward_after_proj(forch::Tensor qkv_mixed, forch::Tensor z_raw,
+    std::optional<forch::Tensor> ba_merged, const forch::Tensor *hidden_states,
+    int64_t rows, forch::DType out_dtype, GDNCache &cache,
+    const cache::GDNInputs &in, bool fused) {
+    auto z = z_raw | forch::op::reshape({rows, num_v_heads, head_v_dim});
 
     std::optional<forch::Tensor> gdn_out_opt;
     if (in.verify) {
       if (!fused || !conv1d_weight_kc_ || !neg_exp_a_log_ || !dt_bias_f32_
-        || !in.verify_in_slots || !in.verify_out_sids || head_k_dim != 128
-        || head_v_dim != 128 || in.verify_m <= 1 || rows % in.verify_m != 0)
+        || !in.verify_in_slots || !in.verify_out_sids
+        || !in.verify_state_in_slots || !in.verify_state_out_slots
+        || !in.verify_replay_counts || head_k_dim != 128 || head_v_dim != 128
+        || in.verify_m <= 1 || rows % in.verify_m != 0)
         throw forch::exception("qwen3.5: invalid GDN verify configuration");
       const int64_t d     = rows / in.verify_m;
       const int64_t m     = in.verify_m;
@@ -688,13 +730,14 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
         *in.verify_out_sids);
       auto ba2 = ba_merged
         ? *ba_merged
-        : forch::op::cat(1)(in_proj_b->forward(hidden_states),
-            in_proj_a->forward(hidden_states));
+        : forch::op::cat(1)(in_proj_b->forward(*hidden_states),
+            in_proj_a->forward(*hidden_states));
       auto ba3 = ba2 | forch::op::reshape({d, m, 2 * num_v_heads});
       auto vout = forch::op::gdn_verify_fused950(
         scale, num_k_heads, num_v_heads, head_k_dim, cache.slots(), 1e-6F)(
         cc_y, ba3, *neg_exp_a_log_, *dt_bias_f32_, cache.state_all(),
-        *in.verify_in_slots, *in.verify_out_sids);
+        cache.replay_buf(), *in.verify_state_in_slots,
+        *in.verify_state_out_slots, *in.verify_replay_counts);
       gdn_out_opt = vout | forch::op::reshape({rows, num_v_heads, head_v_dim});
       cache.update_inplace(cc_y, *gdn_out_opt);
     } else {
@@ -759,8 +802,8 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
             return {std::move(parts[0]), std::move(parts[1])};
           }()
         : std::pair<forch::Tensor, forch::Tensor>{
-            in_proj_b->forward(hidden_states),
-            in_proj_a->forward(hidden_states)};
+            in_proj_b->forward(*hidden_states),
+            in_proj_a->forward(*hidden_states)};
 
       // ── q/k/v 切分 + l2norm ──
       auto qkv_parts =
@@ -825,7 +868,7 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
         : (w | forch::op::cast(forch::DType::BF16));
       auto gq = forch::op::rms_norm_gated_mx_quant950(eps)(o3, z, wb);
       return out_proj->forward_prequant(
-        {gq.y, gq.mxscale, gq.y.shape(), hidden_states.dtype(), true});
+        {gq.y, gq.mxscale, gq.y.shape(), out_dtype, true});
     }
     if (out_proj->is_fp8() && !out_proj->is_mxfp8() && head_v_dim == 128
       && gdn_out.dtype() == forch::DType::BF16
@@ -839,7 +882,7 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
         : (w | forch::op::cast(forch::DType::BF16));
       auto gq = forch::op::rms_norm_gated_block_quant950(eps, 448.0F)(o3, z, wb);
       return out_proj->forward_prequant(
-        {gq.y, gq.scale, gq.y.shape(), hidden_states.dtype(), false});
+        {gq.y, gq.scale, gq.y.shape(), out_dtype, false});
     }
     auto o     = gdn_out | forch::op::reshape({rows * num_v_heads, head_v_dim});
     auto z2    = z | forch::op::reshape({rows * num_v_heads, head_v_dim});
@@ -878,12 +921,13 @@ struct Qwen35DecoderLayer : public forch::nn::Module {
       RMSNormZeroCentered(config.hidden_size, config.rms_norm_eps));
   }
 
-  template <typename BackendT> void convert_to_mxfp8(BackendT &backend) {
+  template <typename BackendT>
+  void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
     if (is_full_attention)
-      self_attn->convert_to_mxfp8(backend);
+      self_attn->convert_to_mxfp8(backend, include_bf16);
     else
-      linear_attn->convert_to_mxfp8(backend);
-    mlp->convert_to_mxfp8(backend);
+      linear_attn->convert_to_mxfp8(backend, include_bf16);
+    mlp->convert_to_mxfp8(backend, include_bf16);
   }
 
   std::pair<forch::Tensor, forch::Tensor> forward_residual(forch::Tensor hidden,
@@ -989,9 +1033,10 @@ struct Qwen35TextModel : public forch::nn::Module {
     rotary_emb = register_loadable("rotary_emb", Qwen35RotaryEmbedding(config));
   }
 
-  template <typename BackendT> void convert_to_mxfp8(BackendT &backend) {
+  template <typename BackendT>
+  void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
     for (size_t i = 0; i < layers->size(); ++i)
-      (*layers)[i]->convert_to_mxfp8(backend);
+      (*layers)[i]->convert_to_mxfp8(backend, include_bf16);
   }
 
   forch::Tensor forward(const ForwardInputs &in,
@@ -1024,8 +1069,9 @@ struct Qwen35Model : public forch::nn::Module {
       "language_model", Qwen35TextModel(config, engine_config));
   }
 
-  template <typename BackendT> void convert_to_mxfp8(BackendT &backend) {
-    language_model->convert_to_mxfp8(backend);
+  template <typename BackendT>
+  void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
+    language_model->convert_to_mxfp8(backend, include_bf16);
   }
 
   forch::Tensor forward(const ForwardInputs &in,
@@ -1048,8 +1094,9 @@ struct Qwen35ForCausalLM : public forch::nn::Module {
         engine_config.logits_topk, engine_config.tp, forch::DType::BF16));
   }
 
-  template <typename BackendT> void convert_to_mxfp8(BackendT &backend) {
-    model->convert_to_mxfp8(backend);
+  template <typename BackendT>
+  void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
+    model->convert_to_mxfp8(backend, include_bf16);
   }
 
   std::pair<forch::op::TopKOutputs, forch::Tensor> forward_with_hidden(
@@ -1106,10 +1153,11 @@ struct Qwen35MtpModel : public forch::nn::Module {
     rotary_emb = register_loadable("rotary_emb", Qwen35RotaryEmbedding(config));
   }
 
-  template <typename BackendT> void convert_to_mxfp8(BackendT &backend) {
+  template <typename BackendT>
+  void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
     fc->convert_bf16_to_mxfp8(backend);
     for (size_t i = 0; i < layers->size(); ++i)
-      (*layers)[i]->convert_to_mxfp8(backend);
+      (*layers)[i]->convert_to_mxfp8(backend, include_bf16);
     lm_head_->init_mxfp8_draft(backend);
   }
 

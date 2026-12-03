@@ -213,9 +213,16 @@ struct EsCTensorHolder *forch_ge_create_gdn_verify_fused950(
   struct EsCGraphBuilder *owner, struct EsCTensorHolder *mixed_qkv,
   struct EsCTensorHolder *ba, struct EsCTensorHolder *neg_exp_a,
   struct EsCTensorHolder *dt_bias, struct EsCTensorHolder *state,
-  struct EsCTensorHolder *in_slots, struct EsCTensorHolder *out_sids,
+  struct EsCTensorHolder *replay_buf, struct EsCTensorHolder *in_slots,
+  struct EsCTensorHolder *out_slots, struct EsCTensorHolder *replay_counts,
   float scale, int64_t nk, int64_t nv, int64_t head_dim, int64_t b_slots,
   float eps, const int64_t *out_dims, size_t out_dim_num, C_DataType out_dtype);
+
+struct EsCTensorHolder *forch_ge_create_qsa_sparse_attention950(
+  struct EsCGraphBuilder *owner, struct EsCTensorHolder *q,
+  struct EsCTensorHolder *k, struct EsCTensorHolder *v,
+  struct EsCTensorHolder *slots, float softmax_scale, const int64_t *out_dims,
+  size_t out_dim_num, C_DataType out_dtype);
 
 forch_ge_swiglu_gq_output_t forch_ge_create_swiglu_mx_quant(
   struct EsCGraphBuilder *owner, struct EsCTensorHolder *x, int64_t activate_dim,

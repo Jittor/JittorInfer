@@ -1036,13 +1036,15 @@ EsCTensorHolder *forch_ge_create_causal_conv1d_verify950(
 
 EsCTensorHolder *forch_ge_create_gdn_verify_fused950(EsCGraphBuilder *owner,
   EsCTensorHolder *mixed_qkv, EsCTensorHolder *ba, EsCTensorHolder *neg_exp_a,
-  EsCTensorHolder *dt_bias, EsCTensorHolder *state, EsCTensorHolder *in_slots,
-  EsCTensorHolder *out_sids, float scale, int64_t nk, int64_t nv,
+  EsCTensorHolder *dt_bias, EsCTensorHolder *state, EsCTensorHolder *replay_buf,
+  EsCTensorHolder *in_slots, EsCTensorHolder *out_slots,
+  EsCTensorHolder *replay_counts, float scale, int64_t nk, int64_t nv,
   int64_t head_dim, int64_t b_slots, float eps, const int64_t *out_dims,
   size_t out_dim_num, C_DataType out_dtype) {
   if (owner == nullptr || mixed_qkv == nullptr || ba == nullptr
     || neg_exp_a == nullptr || dt_bias == nullptr || state == nullptr
-    || in_slots == nullptr || out_sids == nullptr) {
+    || replay_buf == nullptr || in_slots == nullptr || out_slots == nullptr
+    || replay_counts == nullptr) {
     set_error("forch_ge_create_gdn_verify_fused950: null required input");
     return nullptr;
   }
@@ -1060,8 +1062,10 @@ EsCTensorHolder *forch_ge_create_gdn_verify_fused950(EsCGraphBuilder *owner,
         {"neg_exp_a", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
         {"dt_bias", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
         {"state", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"replay_buf", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
         {"in_slots", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
-        {"out_sids", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"out_slots", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"replay_counts", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
       })
       .IrDefOutputs({
         {"out", ge::es::CompliantNodeBuilder::kEsIrOutputRequired, ""},
@@ -1095,8 +1099,58 @@ EsCTensorHolder *forch_ge_create_gdn_verify_fused950(EsCGraphBuilder *owner,
     return true;
   };
   if (!link(mixed_qkv, 0) || !link(ba, 1) || !link(neg_exp_a, 2)
-    || !link(dt_bias, 3) || !link(state, 4) || !link(in_slots, 5)
-    || !link(out_sids, 6)) {
+    || !link(dt_bias, 3) || !link(state, 4) || !link(replay_buf, 5)
+    || !link(in_slots, 6) || !link(out_slots, 7) || !link(replay_counts, 8)) {
+    return nullptr;
+  }
+  return builder.GetTensorHolderFromNode(node, 0);
+}
+
+EsCTensorHolder *forch_ge_create_qsa_sparse_attention950(EsCGraphBuilder *owner,
+  EsCTensorHolder *q, EsCTensorHolder *k, EsCTensorHolder *v,
+  EsCTensorHolder *slots, float softmax_scale, const int64_t *out_dims,
+  size_t out_dim_num, C_DataType out_dtype) {
+  if (owner == nullptr || q == nullptr || k == nullptr || v == nullptr
+    || slots == nullptr) {
+    set_error("forch_ge_create_qsa_sparse_attention950: null required input");
+    return nullptr;
+  }
+  auto &builder = *owner;
+  auto  ge_graph = builder.GetGraph();
+  std::vector<int64_t> out_shape(out_dims, out_dims + out_dim_num);
+
+  auto node =
+    ge::es::CompliantNodeBuilder(ge_graph)
+      .OpType("QsaSparseAttention950")
+      .Name(builder.GenerateNodeName("QsaSparseAttention950").GetString())
+      .IrDefInputs({
+        {"q", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"k", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"v", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"slots", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+      })
+      .IrDefOutputs({
+        {"out", ge::es::CompliantNodeBuilder::kEsIrOutputRequired, ""},
+      })
+      .IrDefAttrs({
+        {"softmax_scale", ge::es::CompliantNodeBuilder::kEsAttrOptional,
+          "Float", ge::es::CreateFrom(softmax_scale)},
+      })
+      .InstanceOutputShape("out", out_shape)
+      .InstanceOutputDataType("out", static_cast<ge::DataType>(out_dtype))
+      .InstanceOutputFormat("out", ge::FORMAT_ND)
+      .Build();
+
+  auto link = [&](EsCTensorHolder *src, int dst_idx) -> bool {
+    auto st = ge::es::AddEdgeAndUpdatePeerDesc(
+      *ge_graph, src->GetProducer(), src->GetOutIndex(), node, dst_idx);
+    if (st != ge::GRAPH_SUCCESS) {
+      set_ge_error(st, "QsaSparseAttention950 AddEdgeAndUpdatePeerDesc failed");
+      return false;
+    }
+    return true;
+  };
+  if (!link(q, 0) || !link(k, 1) || !link(v, 2) || !link(slots, 3)) {
     return nullptr;
   }
   return builder.GetTensorHolderFromNode(node, 0);

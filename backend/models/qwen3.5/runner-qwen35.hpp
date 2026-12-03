@@ -77,13 +77,16 @@ public:
     else
       model_ = &make_owned<Qwen35ForCausalLM>(config, cfg);
     std::visit([&](auto *model) { model->load(&loader, ""); }, model_);
-    if (cfg.optimization.use_mxfp8) {
+    if (cfg.optimization.use_mxfp8 || cfg.optimization.bf16_to_mxfp8) {
       const auto t0 = std::chrono::steady_clock::now();
       std::visit(
         [&](auto *model) {
           if constexpr (std::is_same_v<std::decay_t<decltype(*model)>,
                           Qwen35ForCausalLM>) {
-            model->convert_to_mxfp8(backend_);
+            model->convert_to_mxfp8(backend_, cfg.optimization.bf16_to_mxfp8);
+            if (cfg.optimization.mxfp8_lm_head)
+              model->lm_head->init_mxfp8_draft(
+                backend_, /*use_for_main=*/true);
           }
         },
         model_);
@@ -93,8 +96,8 @@ public:
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
           .count();
       spdlog::info(
-        "Qwen35Runner: converted FP8 weights to device-resident MXFP8 in {:.2f}s",
-        secs);
+        "Qwen35Runner: converted weights to device-resident MXFP8 (bf16_to_mxfp8={}) in {:.2f}s",
+        cfg.optimization.bf16_to_mxfp8, secs);
     }
     const auto layers = std::visit(
       [](auto *model) {
@@ -117,6 +120,8 @@ public:
     }
     const int64_t verify_m = num_spec_tokens_ > 0 ? (num_spec_tokens_ + 1) : 1;
     gdn_state_offset_.assign(cfg.max_num_request, 0);
+    gdn_state_bank_.assign(cfg.max_num_request, 0);
+    gdn_replay_len_.assign(cfg.max_num_request, 0);
     last_prefill_slot_row_.assign(cfg.max_num_request, -1);
     last_verify_slot_row_.assign(cfg.max_num_request, -1);
 
@@ -170,8 +175,8 @@ public:
                dense_model->model->language_model->embed_tokens,
                dense_model->lm_head);
       mtp_model_->load(&loader, "mtp");
-      if (cfg.optimization.use_mxfp8) {
-        mtp_model_->convert_to_mxfp8(backend_);
+      if (cfg.optimization.use_mxfp8 || cfg.optimization.bf16_to_mxfp8) {
+        mtp_model_->convert_to_mxfp8(backend_, cfg.optimization.bf16_to_mxfp8);
       }
       loader.drop_page_cache();
       malloc_trim(0);
@@ -227,7 +232,15 @@ public:
                 : "FP32 eager GDR, single-token graphs, origin precision",
       num_spec_tokens_);
 
-    build_reset_graph(); // Must precede the main graphs; see file header.
+    if (!gdn_caches_.empty() && gdn_caches_[0]->reset_slot_direct(0)) {
+      backend_.sync_zero_device();
+      use_direct_reset_ = true;
+      spdlog::info(
+        "Qwen35Runner: using async direct device memset for slot reset ({} GDN layers)",
+        gdn_caches_.size());
+    } else {
+      build_reset_graph(); // Must precede the main graphs; see file header.
+    }
 
     std::optional<forch::Tensor> pending_hidden_wb;
     const auto                   forward = [&, fused_gdn](const ForwardInputs &in) {
@@ -260,16 +273,41 @@ public:
     };
 
     if (num_spec_tokens_ > 0) {
-      // MTP mode: 6 main 64L graphs (3 Verify + 3 Prefill) + lightweight 1L MTP
+      // MTP mode: host-RAM-aware Verify + Prefill buckets + lightweight 1L MTP
       // draft/extend graphs.
       const auto pf_attn = cfg.optimization.fuse_attention
         ? cache::AttentionType::TND
         : cache::AttentionType::Eager;
 
+      uint64_t host_ram_gib = 64;
+      {
+        const long pages     = sysconf(_SC_PHYS_PAGES);
+        const long page_size = sysconf(_SC_PAGE_SIZE);
+        if (pages > 0 && page_size > 0) {
+          host_ram_gib =
+            (static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size))
+            >> 30;
+        }
+      }
+
       std::set<int64_t> d_buckets;
-      for (int64_t d : {int64_t{1}, int64_t{8}, int64_t{16}}) {
-        if (d < cfg.max_num_request)
-          d_buckets.insert(d);
+      if (cfg.max_num_request >= 64) {
+        if (host_ram_gib > 40) {
+          for (int64_t d : {int64_t{1}, int64_t{8}, int64_t{16}, int64_t{32}})
+            if (d < cfg.max_num_request)
+              d_buckets.insert(d);
+        } else {
+          // Stay within 32 GiB host RAM (same 4 verify graphs as bs=32) while
+          // unlocking bs=64 to saturate Ascend 950PR's FP8 compute ridge point.
+          for (int64_t d : {int64_t{1}, int64_t{16}, int64_t{32}})
+            if (d < cfg.max_num_request)
+              d_buckets.insert(d);
+        }
+      } else {
+        for (int64_t d : {int64_t{1}, int64_t{8}, int64_t{16}}) {
+          if (d < cfg.max_num_request)
+            d_buckets.insert(d);
+        }
       }
       d_buckets.insert(cfg.max_num_request);
 
@@ -280,17 +318,6 @@ public:
           loader.drop_page_cache();
           malloc_trim(0);
           dropped_after_first = true;
-        }
-      }
-
-      uint64_t host_ram_gib = 64;
-      {
-        const long pages     = sysconf(_SC_PHYS_PAGES);
-        const long page_size = sysconf(_SC_PAGE_SIZE);
-        if (pages > 0 && page_size > 0) {
-          host_ram_gib =
-            (static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size))
-            >> 30;
         }
       }
 
@@ -400,8 +427,11 @@ public:
 
   void reset_slot(int64_t slot) override {
     CacheRunner::reset_slot(slot);
-    if (slot >= 0 && slot < static_cast<int64_t>(gdn_state_offset_.size()))
+    if (slot >= 0 && slot < static_cast<int64_t>(gdn_state_offset_.size())) {
       gdn_state_offset_[slot] = 0;
+      gdn_state_bank_[slot]   = 0;
+      gdn_replay_len_[slot]   = 0;
+    }
     if (mtp_slot_map_)
       mtp_slot_map_->reset_slot(slot);
   }
@@ -479,8 +509,11 @@ public:
                        .set_name("position_ids"));
     attention()->feed(counts, T, cache::PackType::Compact, vg->attention_type,
       inputs, /*compact_decode=*/false);
-    gdn()->feed_verify(counts, gdn_state_offset_, D, M, inputs);
+    gdn()->feed_verify(counts, gdn_state_offset_, gdn_state_bank_,
+      gdn_replay_len_, D, M, inputs);
     feed_caches(inputs);
+    for (const auto *gdn_c : gdn_caches_)
+      gdn_c->feed_replay(inputs);
 
     auto        outputs = vg->executable->run(inputs);
     const auto &v       = outputs.get("vals");
@@ -587,9 +620,17 @@ public:
       if (accepted_tokens[sid].empty())
         continue;
       const int64_t a = static_cast<int64_t>(accepted_tokens[sid].size());
-      // 1) Rewind main KV cursor to start_pos + a & select GDN snapshot a - 1.
+      // 1) Rewind main KV cursor to start_pos + a, select conv snapshot a - 1,
+      //    and update lazy-commit 2-bank GDN state (swap bank if all M accepted,
+      //    else keep bank and schedule a replay steps on the next verify).
       slot_map()->rewind(sid, start_positions[sid] + a);
       gdn_state_offset_[sid] = a - 1;
+      if (a == num_spec_tokens_ + 1) {
+        gdn_state_bank_[sid] ^= 1;
+        gdn_replay_len_[sid] = 0;
+      } else {
+        gdn_replay_len_[sid] = a;
+      }
 
       const int64_t h_base = last_verify_slot_row_[sid];
       if (h_base < 0)
@@ -920,10 +961,19 @@ private:
   // A reused slot still holds the previous request's state; zero it so the
   // first token starts from clean history.
   void on_admit(int64_t slot) override {
-    if (slot >= 0 && slot < static_cast<int64_t>(gdn_state_offset_.size()))
+    if (slot >= 0 && slot < static_cast<int64_t>(gdn_state_offset_.size())) {
       gdn_state_offset_[slot] = 0;
+      gdn_state_bank_[slot]   = 0;
+      gdn_replay_len_[slot]   = 0;
+    }
     if (mtp_slot_map_)
       mtp_slot_map_->reset_slot(slot);
+    if (use_direct_reset_) {
+      for (const auto *gdn : gdn_caches_)
+        gdn->reset_slot_direct(slot);
+      backend_.sync_zero_device();
+      return;
+    }
     if (!reset_graph_)
       return;
     forch::TensorList inputs;
@@ -991,10 +1041,13 @@ private:
   cache::Pool                              *mtp_hidden_pool_       = nullptr;
   cache::Pool                              *mtp_draft_hidden_pool_ = nullptr;
   std::vector<int64_t>                      gdn_state_offset_;
+  std::vector<int64_t>                      gdn_state_bank_;
+  std::vector<int64_t>                      gdn_replay_len_;
   std::vector<int64_t>                      last_prefill_slot_row_;
   std::vector<int64_t>                      last_verify_slot_row_;
 
   // Unloaded by ~Qwen35Runner(), before the base releases pools and weights.
+  bool                                       use_direct_reset_ = false;
   std::unique_ptr<forch::GEBackend::GEGraph> reset_graph_;
   std::vector<VerifyGraph>                   verify_graphs_;
   std::vector<MtpExtendGraph>                mtp_extend_graphs_;

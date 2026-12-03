@@ -57,8 +57,11 @@ struct GDNInputs {
   std::optional<forch::Tensor> conv_qsl;    // INT32 [B+1]: cumulative query_start_loc (Compact).
   std::optional<forch::Tensor> conv_cidx;   // INT32 [B]: slot id or -1 for idle slots.
   std::optional<forch::Tensor> conv_init;   // INT32 [B]: constant 1s (use conv_states).
-  std::optional<forch::Tensor> verify_in_slots; // INT32 [D]: offset*B + sid or -1
-  std::optional<forch::Tensor> verify_out_sids; // INT32 [D]: sid or 0
+  std::optional<forch::Tensor> verify_in_slots;        // INT32 [D]: conv offset*B + sid or -1
+  std::optional<forch::Tensor> verify_out_sids;        // INT32 [D]: sid or 0
+  std::optional<forch::Tensor> verify_state_in_slots;  // INT32 [D]: bank*B + sid or -1
+  std::optional<forch::Tensor> verify_state_out_slots; // INT32 [D]: (1-bank)*B + sid or 0
+  std::optional<forch::Tensor> verify_replay_counts;   // INT32 [D]: 0..M-1
 };
 
 namespace detail {
@@ -298,41 +301,65 @@ public:
       .conv_write      = forch::op::create_input({slots_ * kernel_},
                            forch::DType::INT64)
                            .set_name(tag + "_conv_write"),
-      .verify_in_slots = forch::op::create_input({d}, forch::DType::INT32)
-                           .set_name(tag + "_in_slots"),
-      .verify_out_sids = forch::op::create_input({d}, forch::DType::INT32)
-                           .set_name(tag + "_out_sids"),
+      .verify_in_slots        = forch::op::create_input({d}, forch::DType::INT32)
+                                  .set_name(tag + "_in_slots"),
+      .verify_out_sids        = forch::op::create_input({d}, forch::DType::INT32)
+                                  .set_name(tag + "_out_sids"),
+      .verify_state_in_slots  = forch::op::create_input({d}, forch::DType::INT32)
+                                  .set_name(tag + "_st_in_slots"),
+      .verify_state_out_slots = forch::op::create_input({d}, forch::DType::INT32)
+                                  .set_name(tag + "_st_out_slots"),
+      .verify_replay_counts   = forch::op::create_input({d}, forch::DType::INT32)
+                                  .set_name(tag + "_rep_counts"),
     };
     return verify_groups_.emplace(key, std::move(in)).first->second;
   }
 
-  /// Runtime inputs for MTP Verify: packs active slots [0..active-1] with
-  /// in_slots[idx] = offsets[sid] * B + sid, out_sids[idx] = sid; idle = -1/0.
+  /// Runtime inputs for MTP Verify:
+  /// - conv: in_slots[idx] = offsets[sid]*B + sid, out_sids[idx] = sid
+  /// - lazy-commit GDN state: state_in[idx] = banks[sid]*B + sid,
+  ///   state_out[idx] = (1-banks[sid])*B + sid, replay_counts[idx] = replay_lens[sid]
   void feed_verify(const std::vector<int64_t> &counts,
-    const std::vector<int64_t> &offsets, int64_t d, int64_t m,
+    const std::vector<int64_t> &offsets, const std::vector<int64_t> &banks,
+    const std::vector<int64_t> &replay_lens, int64_t d, int64_t m,
     forch::TensorList &out) const {
     if (counts.size() != static_cast<size_t>(slots_)
-      || offsets.size() != static_cast<size_t>(slots_))
+      || offsets.size() != static_cast<size_t>(slots_)
+      || banks.size() != static_cast<size_t>(slots_)
+      || replay_lens.size() != static_cast<size_t>(slots_))
       throw forch::exception("gdn metadata: verify slot count mismatch");
     const std::string tag = "gdn_v_d" + std::to_string(d) + "_m"
       + std::to_string(m);
     std::vector<int32_t> in_slots(static_cast<size_t>(d), -1);
     std::vector<int32_t> out_sids(static_cast<size_t>(d), 0);
+    std::vector<int32_t> st_in_slots(static_cast<size_t>(d), -1);
+    std::vector<int32_t> st_out_slots(static_cast<size_t>(d), 0);
+    std::vector<int32_t> rep_counts(static_cast<size_t>(d), 0);
     int64_t              idx = 0;
     for (int64_t sid = 0; sid < slots_; ++sid) {
       if (counts[sid] == 0)
         continue;
-      if (counts[sid] != m || idx >= d || offsets[sid] < 0
-        || offsets[sid] >= m)
+      if (counts[sid] != m || idx >= d || offsets[sid] < 0 || offsets[sid] >= m
+        || banks[sid] < 0 || banks[sid] > 1 || replay_lens[sid] < 0
+        || replay_lens[sid] >= m)
         throw forch::exception("gdn metadata: invalid verify slot plan");
-      in_slots[idx] = static_cast<int32_t>(offsets[sid] * slots_ + sid);
-      out_sids[idx] = static_cast<int32_t>(sid);
+      in_slots[idx]     = static_cast<int32_t>(offsets[sid] * slots_ + sid);
+      out_sids[idx]     = static_cast<int32_t>(sid);
+      st_in_slots[idx]  = static_cast<int32_t>(banks[sid] * slots_ + sid);
+      st_out_slots[idx] = static_cast<int32_t>((1 - banks[sid]) * slots_ + sid);
+      rep_counts[idx]   = static_cast<int32_t>(replay_lens[sid]);
       ++idx;
     }
     out.push_back(forch::op::load_from_vector(std::move(in_slots), {d})
                     .set_name(tag + "_in_slots"));
     out.push_back(forch::op::load_from_vector(std::move(out_sids), {d})
                     .set_name(tag + "_out_sids"));
+    out.push_back(forch::op::load_from_vector(std::move(st_in_slots), {d})
+                    .set_name(tag + "_st_in_slots"));
+    out.push_back(forch::op::load_from_vector(std::move(st_out_slots), {d})
+                    .set_name(tag + "_st_out_slots"));
+    out.push_back(forch::op::load_from_vector(std::move(rep_counts), {d})
+                    .set_name(tag + "_rep_counts"));
   }
 
 private:
@@ -352,20 +379,32 @@ private:
 
 class GDNCache {
 public:
+  static constexpr int64_t kReplayEntryPad = 16;
+
   GDNCache(forch::Backend *backend, const GDNGeometry &geometry,
     forch::DType state_dtype, std::string name)
       : geo_(geometry), name_(std::move(name)),
         state_(backend, name_ + "_state",
-          geometry.slots * geometry.num_snapshots,
+          geometry.slots * (geometry.num_snapshots > 1 ? 2 : 1),
           geometry.num_v_heads * geometry.head_v_dim * geometry.head_k_dim,
           state_dtype),
         conv_(backend, name_ + "_conv",
           geometry.slots * geometry.num_snapshots,
-          geometry.conv_state_len * geometry.conv_channels, forch::DType::BF16) {}
+          geometry.conv_state_len * geometry.conv_channels, forch::DType::BF16) {
+    if (geometry.num_snapshots > 1) {
+      const int64_t entry_stride =
+        geometry.head_k_dim + geometry.head_v_dim + kReplayEntryPad;
+      replay_.emplace(backend, name_ + "_replay", geometry.slots,
+        geometry.num_v_heads * (geometry.num_snapshots - 1) * entry_stride,
+        forch::DType::BF16);
+    }
+  }
 
   void init() {
     state_.init();
     conv_.init();
+    if (replay_)
+      replay_->init();
   }
 
   int64_t slots() const {
@@ -374,10 +413,13 @@ public:
   int64_t num_snapshots() const {
     return geo_.num_snapshots;
   }
+  int64_t state_banks() const {
+    return geo_.num_snapshots > 1 ? 2 : 1;
+  }
 
   /// Snapshot-0 recurrent state view [B, Nv, Dv, Dk] (prefill / non-MTP decode).
   forch::Tensor state() {
-    auto s = geo_.num_snapshots == 1
+    auto s = state_banks() == 1
       ? state_.input()
       : (state_.input()
           | forch::op::slice({forch::op::Slice::Interval{0, geo_.slots},
@@ -387,11 +429,22 @@ public:
         {geo_.slots, geo_.num_v_heads, geo_.head_v_dim, geo_.head_k_dim});
   }
 
-  /// Full multi-snapshot recurrent state view [M*B, Nv, Dv, Dk] (in-place verify).
+  /// Full 2-bank recurrent state view [2*B, Nv, Dv, Dk] (in-place lazy-commit verify).
   forch::Tensor state_all() {
     return state_.input()
-      | forch::op::reshape({geo_.slots * geo_.num_snapshots, geo_.num_v_heads,
+      | forch::op::reshape({geo_.slots * state_banks(), geo_.num_v_heads,
         geo_.head_v_dim, geo_.head_k_dim});
+  }
+
+  /// Compact replay metadata buffer [B, Nv, M-1, Dk+Dv+16] BF16 for lazy-commit verify.
+  forch::Tensor replay_buf() {
+    if (!replay_)
+      throw forch::exception("gdn cache: replay buffer not allocated");
+    const int64_t entry_stride =
+      geo_.head_k_dim + geo_.head_v_dim + kReplayEntryPad;
+    return replay_->input()
+      | forch::op::reshape(
+        {geo_.slots, geo_.num_v_heads, geo_.num_snapshots - 1, entry_stride});
   }
 
   /// Conv state view [M*B, state_len, C] for native CausalConv1d and Verify.
@@ -459,9 +512,19 @@ public:
     outputs.push_back(tracker(conv_.zero_row(slot), "_conv_z"));
   }
 
+  /// Fast direct device-side zeroing of one slot's snapshot-0 state & conv.
+  bool reset_slot_direct(int64_t slot) const {
+    return state_.zero_row_direct(slot) && conv_.zero_row_direct(slot);
+  }
+
   void feed(forch::TensorList &inputs) const {
     inputs.push_back(state_.tensor());
     inputs.push_back(conv_.tensor());
+  }
+
+  void feed_replay(forch::TensorList &inputs) const {
+    if (replay_)
+      inputs.push_back(replay_->tensor());
   }
 
 private:
@@ -475,6 +538,7 @@ private:
   GDNGeometry                  geo_;
   std::string                  name_;
   Pool                         state_, conv_;
+  std::optional<Pool>          replay_;
   std::optional<forch::Tensor> state_next_, conv_next_;
 };
 

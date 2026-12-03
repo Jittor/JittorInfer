@@ -300,14 +300,17 @@ inline auto causal_conv1d_verify950(int64_t b_slots) {
 }
 
 /**
- * Custom Ascend 950 M-step MTP verify fused GDN kernel:
- * Reads initial state once from state[in_slots[d]], steps through M tokens in
- * vector registers, writes M post-states to state[m * b_slots + out_sids[d]].
+ * Custom Ascend 950 M-step MTP verify fused GDN kernel (Lazy-Commit 2-bank):
+ * Optionally replays replay_counts[d] (0..M-1) previously accepted steps from
+ * replay_buf[sid] onto state[in_slots[d]], steps through M verify tokens in
+ * registers, writes ONLY the single final state to state[out_slots[d]], and
+ * saves M-1 compact replay entries to replay_buf[sid] (>2x less HBM traffic!).
  *
  * Inputs:  mixed_qkv [D, M, QKV] BF16, ba [D, M, 2*nv] BF16,
  *          neg_exp_a [nv] FP32, dt_bias [nv] FP32,
- *          state [M*B, nv, hd, hd] BF16 (mutated in-place),
- *          in_slots [D] INT32, out_sids [D] INT32
+ *          state [2*B, nv, hd, hd] BF16 (mutated in-place),
+ *          replay_buf [B, nv, M-1, 2*hd+16] BF16 (mutated in-place),
+ *          in_slots [D] INT32, out_slots [D] INT32, replay_counts [D] INT32
  * Output:  out [D, M, nv, hd] BF16
  */
 struct GdnVerifyFused950 : public Function {
@@ -324,8 +327,8 @@ struct GdnVerifyFused950 : public Function {
         eps(eps_) {}
 
   Shape shape(const TensorList &input) const override {
-    if (input.size() != 7)
-      throw exception("gdn_verify_fused950: expects 7 inputs");
+    if (input.size() != 9)
+      throw exception("gdn_verify_fused950: expects 9 inputs");
     const auto &qkv = input[0].shape();
     if (qkv.size() != 3)
       throw exception("gdn_verify_fused950: mixed_qkv must be 3D [D, M, QKV]");
@@ -344,8 +347,59 @@ struct GdnVerifyFused950 : public Function {
 
 inline auto gdn_verify_fused950(float scale, int64_t nk, int64_t nv,
   int64_t head_dim, int64_t b_slots, float eps = 1e-6F) {
-  return TensorBuildCurry<7>{std::make_unique<GdnVerifyFused950>(
+  return TensorBuildCurry<9>{std::make_unique<GdnVerifyFused950>(
     scale, nk, nv, head_dim, b_slots, eps)};
+}
+
+/**
+ * Custom Ascend 950 fused QSA sparse GQA attention kernel (QsaSparseAttention950):
+ * Single-launch MIX_AIC_1_2 kernel over physical KV slots with direct GM->L1
+ * run-coalesced gather (contiguous 64-slot, 4-token QSA blocks, or arbitrary sparse),
+ * 2-stage double-buffered Cube QK + Cube PV, FP32 SIMD online softmax, and
+ * in-kernel SyncAll split-K merge.
+ *
+ * Inputs:
+ *   [0] q     [R, Hq, 256]  BF16
+ *   [1] k     [N, Hkv, 256] BF16
+ *   [2] v     [N, Hkv, 256] BF16
+ *   [3] slots [R, S]        INT32 (negative = padding, valid in [0, N))
+ * Output:
+ *   out [R, Hq, 256] BF16
+ */
+struct QsaSparseAttention950 : public Function {
+  float softmax_scale;
+
+  explicit QsaSparseAttention950(float softmax_scale_ = 0.0625F)
+      : softmax_scale(softmax_scale_) {}
+
+  Shape shape(const TensorList &input) const override {
+    if (input.size() != 4)
+      throw exception("qsa_sparse_attention950: expects 4 inputs (q, k, v, slots)");
+    const auto &qs = input[0].shape();
+    const auto &ks = input[1].shape();
+    const auto &vs = input[2].shape();
+    const auto &ss = input[3].shape();
+    if (qs.size() != 3 || ks.size() != 3 || vs.size() != 3 || ss.size() != 2)
+      throw exception("qsa_sparse_attention950: invalid input ranks");
+    if (qs[2] != 256 || ks[2] != 256 || vs[2] != 256)
+      throw exception("qsa_sparse_attention950: head_dim must be 256");
+    if (ks != vs || qs[0] != ss[0] || ks[1] <= 0 || qs[1] % ks[1] != 0)
+      throw exception("qsa_sparse_attention950: incompatible q/k/v/slots shapes");
+    return qs;
+  }
+
+  DType dtype(const TensorList &input) const override {
+    return input[0].dtype();
+  }
+
+  void dump(std::ostream &os) const override {
+    os << "QsaSparseAttention950(scale=" << softmax_scale << ')';
+  }
+};
+
+inline auto qsa_sparse_attention950(float softmax_scale = 0.0625F) {
+  return TensorBuildCurry<4>{
+    std::make_unique<QsaSparseAttention950>(softmax_scale)};
 }
 
 } // namespace forch::op
