@@ -55,6 +55,7 @@ void GEBackend::Impl::init_ge(const Options &options) {
   // A map, so extra_ge_options can overwrite a derived key rather than
   // sitting next to it and losing to whichever the shim inserts first.
   std::map<std::string, std::string> ge_options;
+  ge_options["ge.exec.reuseZeroCopyMemory"] = "1";
   if (options.group.world_size() > 1) {
     ge_options["ge.exec.rankId"] = std::to_string(options.group.rank_id());
     ge_options["ge.exec.rankTableFile"] = options.rank_table_file;

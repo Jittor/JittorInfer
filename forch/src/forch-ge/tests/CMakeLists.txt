@@ -14,3 +14,7 @@ endforeach()
 # so they live in a subdirectory and run via script/forch-ge-run.py.
 add_subdirectory(multirank)
 
+
+find_package(Threads REQUIRED)
+target_link_libraries(forch-ge-test-parallel_build PRIVATE Threads::Threads)
+target_link_libraries(forch-ge-test-const_storage PRIVATE Threads::Threads)

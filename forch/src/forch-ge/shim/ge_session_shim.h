@@ -21,6 +21,7 @@ extern "C" {
 #endif
 
 struct EsCGraphBuilder;
+struct EsCTensorHolder;
 
 typedef struct forch_ge_session   forch_ge_session_t;
 typedef struct forch_ge_rt_tensor forch_ge_rt_tensor_t;
@@ -56,14 +57,16 @@ int forch_ge_session_add_graph(forch_ge_session_t *s, uint32_t graph_id,
   struct EsCGraphBuilder *builder, const char *const (*options)[2],
   size_t                  n_options);
 int forch_ge_session_compile(forch_ge_session_t *s, uint32_t graph_id);
-int forch_ge_session_load(forch_ge_session_t *s, uint32_t graph_id);
+int forch_ge_session_load(
+  forch_ge_session_t *s, uint32_t graph_id, void *stream);
 int forch_ge_session_remove(forch_ge_session_t *s, uint32_t graph_id);
 
-/* 输出数组由 shim 通过 malloc 分配；其每个元素由调用方各自接管所有权
- * （forch_ge_rt_tensor_destroy），外层数组用 free() 释放。 */
-int forch_ge_session_run(forch_ge_session_t *s, uint32_t graph_id,
-  forch_ge_rt_tensor_t *const *inputs, size_t n_in,
-  forch_ge_rt_tensor_t ***outputs_out, size_t *n_out);
+/* Asynchronous GE submission using borrowed device buffers. The caller must
+ * synchronize stream before reading outputs or releasing any buffer owners,
+ * including when submission fails. */
+int forch_ge_session_run_stream(forch_ge_session_t *s, uint32_t graph_id,
+  void *stream, forch_ge_rt_tensor_t *const *inputs, size_t n_in,
+  forch_ge_rt_tensor_t *const *outputs, size_t n_out);
 
 /* ---- runtime tensor 构造 ---- */
 typedef enum {
@@ -87,14 +90,16 @@ void forch_ge_rt_tensor_destroy(forch_ge_rt_tensor_t *t);
  * origin_dims / storage_dims 指针指向 t 内部，仅在 t 存活期间有效。
  */
 typedef struct {
-  void          *data;
-  int64_t        origin_rank;
-  int64_t        storage_rank;
-  const int64_t *origin_dims;
-  const int64_t *storage_dims;
-  C_DataType     dtype;
-  C_Format       origin_format;
-  C_Format       storage_format;
+  forch_ge_placement_t placement;
+  size_t               bytes;
+  void                *data;
+  int64_t              origin_rank;
+  int64_t              storage_rank;
+  const int64_t       *origin_dims;
+  const int64_t       *storage_dims;
+  C_DataType           dtype;
+  C_Format             origin_format;
+  C_Format             storage_format;
 } forch_ge_rt_tensor_info_t;
 
 int forch_ge_rt_tensor_info(
@@ -118,6 +123,17 @@ struct EsCTensor *forch_ge_create_tensor(const void *value, size_t data_size,
 struct EsCTensorHolder *forch_ge_create_const_named(EsCGraphBuilder *owner,
   const void *value, size_t data_size, const int64_t *dims, size_t dim_num,
   C_DataType data_type, const char *name);
+/* ---- Conv2D with format fix-up ----
+ * CANN 生成的 EsConv2D 不会设置 Conv2D 节点端口 desc 的 format（保持 ND），
+ * 而算子 infershape 要求 x 为 NCHW/NHWC、filter 为 NCHW/HWCN（CANN ge
+ * examples/custom_es_api 已知问题）。本包装在 EsConv2D 建节点后，用
+ * GNode::UpdateInputDesc/UpdateOutputDesc 把端口 format 修正为 NCHW
+ * （data_format 仅支持 "NCHW"）。失败返回 nullptr，消息见
+ * forch_ge_last_error()。 */
+EsCTensorHolder *forch_ge_conv2d(EsCTensorHolder *x, EsCTensorHolder *filter,
+  EsCTensorHolder *bias, const int64_t *strides, int64_t strides_num,
+  const int64_t *pads, int64_t pads_num, const int64_t *dilations,
+  int64_t dilations_num, int64_t groups, int64_t offset_x);
 
 #ifdef __cplusplus
 } /* extern "C" */

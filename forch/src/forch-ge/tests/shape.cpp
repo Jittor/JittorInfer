@@ -23,7 +23,7 @@ static bool almost_equal(
   return true;
 }
 
-int test_cast(Backend &backend) {
+int test_cast(const forch::Device &device, Backend &backend) {
   // input 2x2
   Shape              shape = {2, 2};
   std::vector<float> data  = {1.0f, 2.0f, 3.0f, 4.0f};
@@ -37,7 +37,14 @@ int test_cast(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "cast: compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -50,7 +57,8 @@ int test_cast(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  auto out_tensor = outputs.get(std::string("cast_output"));
+  auto out_tensor =
+    outputs.get(std::string("cast_output")) | forch::to_host(backend);
   if (out_tensor.dtype() != DType::BF16) {
     std::cerr << "cast: dtype mismatch" << std::endl;
     return 4;
@@ -76,7 +84,7 @@ int test_cast(Backend &backend) {
   return 0;
 }
 
-int test_permute(Backend &backend) {
+int test_permute(const forch::Device &device, Backend &backend) {
   // input 2x3 -> transpose to 3x2
   Shape                shape     = {2, 3};
   std::vector<float>   data      = {1, 2, 3, 4, 5, 6};
@@ -92,7 +100,14 @@ int test_permute(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "permute: compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -104,8 +119,10 @@ int test_permute(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  const float *out_ptr = reinterpret_cast<const float *>(
-    outputs.get(std::string("permute_output")).get_data());
+  auto host_output =
+    outputs.get(std::string("permute_output")) | forch::to_host(backend);
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   // expected transpose: {1,4,2,5,3,6}
   std::vector<float> expected = {1, 4, 2, 5, 3, 6};
@@ -121,7 +138,7 @@ int test_permute(Backend &backend) {
   return 0;
 }
 
-int test_reshape(Backend &backend) {
+int test_reshape(const forch::Device &device, Backend &backend) {
   // input 2x3 -> reshape to 3x2 (row-major)
   Shape              shape     = {2, 3};
   std::vector<float> data      = {1, 2, 3, 4, 5, 6};
@@ -136,7 +153,14 @@ int test_reshape(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "reshape: compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -148,8 +172,10 @@ int test_reshape(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  const float *out_ptr = reinterpret_cast<const float *>(
-    outputs.get(std::string("reshape_output")).get_data());
+  auto host_output =
+    outputs.get(std::string("reshape_output")) | forch::to_host(backend);
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   // expected reinterpretation: {1,2,3,4,5,6} laid out as 3x2
   std::vector<float> expected = {1, 2, 3, 4, 5, 6};
@@ -166,17 +192,18 @@ int test_reshape(Backend &backend) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   int r = 0;
-  r     = test_cast(backend);
+  r     = test_cast(device, backend);
   if (r != 0)
     return r;
-  r = test_permute(backend);
+  r = test_permute(device, backend);
   if (r != 0)
     return r;
-  r = test_reshape(backend);
+  r = test_reshape(device, backend);
   if (r != 0)
     return r;
   std::cout << "All shape tests passed." << std::endl;

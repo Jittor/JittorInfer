@@ -54,8 +54,9 @@ static std::vector<T> trilu_reference(const std::vector<T> &data,
   return out;
 }
 
-static int run_trilu_case(Backend &backend, bool upper, const Shape &shape,
-  const std::vector<float> &data, int64_t diagonal, const char *case_name) {
+static int run_trilu_case(const forch::Device &device, Backend &backend,
+  bool upper, const Shape &shape, const std::vector<float> &data,
+  int64_t diagonal, const char *case_name) {
   const auto input_name  = std::string(case_name) + "_input";
   const auto output_name = std::string(case_name) + "_output";
 
@@ -74,7 +75,14 @@ static int run_trilu_case(Backend &backend, bool upper, const Shape &shape,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -87,7 +95,7 @@ static int run_trilu_case(Backend &backend, bool upper, const Shape &shape,
   auto in_tensor =
     op::load_from_vector(std::move(data_copy), shape).set_name(input_name);
   auto outputs    = graph.run({in_tensor});
-  auto out_tensor = outputs.get(output_name);
+  auto out_tensor = outputs.get(output_name) | forch::to_host(backend);
   if (out_tensor.shape() != shape || out_tensor.dtype() != DType::FP32) {
     std::cerr << case_name << ": runtime shape/dtype mismatch" << std::endl;
     return 3;
@@ -109,8 +117,9 @@ static int run_trilu_case(Backend &backend, bool upper, const Shape &shape,
   return 0;
 }
 
-static int run_tril_int_case(Backend &backend, const Shape &shape,
-  const std::vector<int32_t> &data, int64_t diagonal, const char *case_name) {
+static int run_tril_int_case(const forch::Device &device, Backend &backend,
+  const Shape &shape, const std::vector<int32_t> &data, int64_t diagonal,
+  const char *case_name) {
   const auto input_name  = std::string(case_name) + "_input";
   const auto output_name = std::string(case_name) + "_output";
 
@@ -127,7 +136,14 @@ static int run_tril_int_case(Backend &backend, const Shape &shape,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -140,7 +156,7 @@ static int run_tril_int_case(Backend &backend, const Shape &shape,
   auto in_tensor =
     op::load_from_vector(std::move(data_copy), shape).set_name(input_name);
   auto outputs    = graph.run({in_tensor});
-  auto out_tensor = outputs.get(output_name);
+  auto out_tensor = outputs.get(output_name) | forch::to_host(backend);
   if (out_tensor.shape() != shape || out_tensor.dtype() != DType::INT32) {
     std::cerr << case_name << ": runtime shape/dtype mismatch" << std::endl;
     return 3;
@@ -198,7 +214,8 @@ static std::vector<float> iota_data(const Shape &shape, float base = 0.0F) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   // 2D 方阵,diagonal ∈ {-1, 0, 1}(需求必测)
@@ -207,8 +224,8 @@ int main() {
     const auto  data  = iota_data(shape, 1.0F);
     for (int64_t diagonal : {-1, 0, 1}) {
       const auto tag = "tril_4x4_diag" + std::to_string(diagonal);
-      if (int rc =
-            run_trilu_case(backend, false, shape, data, diagonal, tag.c_str());
+      if (int rc = run_trilu_case(
+            device, backend, false, shape, data, diagonal, tag.c_str());
           rc != 0) {
         return rc;
       }
@@ -219,8 +236,8 @@ int main() {
   {
     const Shape shape = {2, 3, 5};
     const auto  data  = iota_data(shape);
-    if (int rc =
-          run_trilu_case(backend, false, shape, data, 0, "tril_b23x35_d0");
+    if (int rc = run_trilu_case(
+          device, backend, false, shape, data, 0, "tril_b23x35_d0");
         rc != 0) {
       return rc;
     }
@@ -230,12 +247,13 @@ int main() {
   {
     const Shape shape = {2, 2, 4, 6};
     const auto  data  = iota_data(shape);
-    if (int rc = run_trilu_case(backend, true, shape, data, 1, "triu_b2246_d1");
+    if (int rc = run_trilu_case(
+          device, backend, true, shape, data, 1, "triu_b2246_d1");
         rc != 0) {
       return rc;
     }
-    if (int rc =
-          run_trilu_case(backend, true, shape, data, -1, "triu_b2246_dneg1");
+    if (int rc = run_trilu_case(
+          device, backend, true, shape, data, -1, "triu_b2246_dneg1");
         rc != 0) {
       return rc;
     }
@@ -246,8 +264,8 @@ int main() {
     const Shape                shape = {3, 4};
     const std::vector<int32_t> data  = {
       1, -2, 3, -4, 5, 6, -7, 8, -9, 10, 11, -12};
-    if (int rc =
-          run_tril_int_case(backend, shape, data, 1, "tril_int32_3x4_d1");
+    if (int rc = run_tril_int_case(
+          device, backend, shape, data, 1, "tril_int32_3x4_d1");
         rc != 0) {
       return rc;
     }

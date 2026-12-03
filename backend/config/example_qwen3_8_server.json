@@ -1,29 +1,33 @@
 {
   "model": "/beegfs/model/Qwen/Qwen3.8-27B",
   "model_options": {
-    "gdn_param_dtype": "bf16"
+    "gdn_param_dtype": "bf16",
+    "vision_canvases": [512]
   },
   "engine": {
-    "n_context": 1024,
-    "max_num_request": 1,
-    "max_num_batched_tokens": 1,
+    "n_context": 4096,
+    "decode_num_seqs": [1, 4],
+    "prefill_graph_num_tokens": [128, 512, 2048],
     "logits_topk": 128,
+    "graph_build_threads": 16,
+    "kv_cache": {
+      "paged": true,
+      "prefix_caching": true,
+      "block_size": 128,
+      "eviction_policy": "lru",
+      "gdn_cache_blocks": 16
+    },
     "optimization": {
       "ge_precision_mode": "auto_bf16",
       "fuse_rope": true,
       "fuse_attention": true
     }
   },
-  "generation": {
-    "max_new_tokens": 1024,
-    "temperature": 1.0,
-    "top_p": 0.9,
-    "top_k": 50,
-    "seed": 42
-  },
-  "server": {
+  "frontend": {
     "served_model_name": "qwen3.8-27b",
     "port": 8000,
+    "tool_call_parser": "qwen3_coder",
+    "reasoning_parser": "qwen3",
     "engine_ready_timeout_secs": 3600
   }
 }

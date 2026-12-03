@@ -63,9 +63,9 @@ static bool close_enough(
   return diff <= abs_tol + rel_tol * std::fabs(expected);
 }
 
-static int run_cumsum_case(Backend &backend, const Shape &shape,
-  const std::vector<float> &data, int64_t axis, bool exclusive, bool reverse,
-  const char *case_name) {
+static int run_cumsum_case(const forch::Device &device, Backend &backend,
+  const Shape &shape, const std::vector<float> &data, int64_t axis,
+  bool exclusive, bool reverse, const char *case_name) {
   const auto input_name  = std::string(case_name) + "_input";
   const auto output_name = std::string(case_name) + "_output";
 
@@ -84,7 +84,14 @@ static int run_cumsum_case(Backend &backend, const Shape &shape,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -97,7 +104,7 @@ static int run_cumsum_case(Backend &backend, const Shape &shape,
   auto in_tensor =
     op::load_from_vector(std::move(data_copy), shape).set_name(input_name);
   auto outputs    = graph.run({in_tensor});
-  auto out_tensor = outputs.get(output_name);
+  auto out_tensor = outputs.get(output_name) | forch::to_host(backend);
   if (out_tensor.shape() != shape || out_tensor.dtype() != DType::FP32) {
     std::cerr << case_name << ": runtime shape/dtype mismatch" << std::endl;
     return 3;
@@ -118,9 +125,9 @@ static int run_cumsum_case(Backend &backend, const Shape &shape,
 }
 
 /// 整数路径的精确对拍(int32 无舍入问题,必须逐位相等)
-static int run_cumsum_int_case(Backend &backend, const Shape &shape,
-  const std::vector<int32_t> &data, int64_t axis, bool exclusive, bool reverse,
-  const char *case_name) {
+static int run_cumsum_int_case(const forch::Device &device, Backend &backend,
+  const Shape &shape, const std::vector<int32_t> &data, int64_t axis,
+  bool exclusive, bool reverse, const char *case_name) {
   const auto input_name  = std::string(case_name) + "_input";
   const auto output_name = std::string(case_name) + "_output";
 
@@ -137,7 +144,14 @@ static int run_cumsum_int_case(Backend &backend, const Shape &shape,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -150,7 +164,7 @@ static int run_cumsum_int_case(Backend &backend, const Shape &shape,
   auto in_tensor =
     op::load_from_vector(std::move(data_copy), shape).set_name(input_name);
   auto outputs    = graph.run({in_tensor});
-  auto out_tensor = outputs.get(output_name);
+  auto out_tensor = outputs.get(output_name) | forch::to_host(backend);
   if (out_tensor.shape() != shape || out_tensor.dtype() != DType::INT32) {
     std::cerr << case_name << ": runtime shape/dtype mismatch" << std::endl;
     return 3;
@@ -192,7 +206,8 @@ static int test_invalid_axis() {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   // axis ∈ {0, -1}、exclusive 两种,加 reverse 与组合
@@ -202,26 +217,26 @@ int main() {
        3.0F, -2.0F, 0.75F, 1.25F, -1.5F, 2.5F, -0.25F, 0.0F, 1.0F, -3.0F, 2.25F,
        0.5F, -1.25F, 3.5F, 1.75F, -2.5F, 0.125F, 2.0F};
     if (int rc = run_cumsum_case(
-          backend, shape, data, 1, false, false, "cumsum_axis1");
+          device, backend, shape, data, 1, false, false, "cumsum_axis1");
         rc != 0) {
       return rc;
     }
     if (int rc = run_cumsum_case(
-          backend, shape, data, -1, false, false, "cumsum_axis_neg1");
+          device, backend, shape, data, -1, false, false, "cumsum_axis_neg1");
         rc != 0) {
       return rc;
     }
-    if (int rc = run_cumsum_case(
-          backend, shape, data, 0, true, false, "cumsum_axis0_exclusive");
+    if (int rc = run_cumsum_case(device, backend, shape, data, 0, true, false,
+          "cumsum_axis0_exclusive");
         rc != 0) {
       return rc;
     }
-    if (int rc = run_cumsum_case(
-          backend, shape, data, -1, false, true, "cumsum_axis_neg1_reverse");
+    if (int rc = run_cumsum_case(device, backend, shape, data, -1, false, true,
+          "cumsum_axis_neg1_reverse");
         rc != 0) {
       return rc;
     }
-    if (int rc = run_cumsum_case(backend, shape, data, 0, true, true,
+    if (int rc = run_cumsum_case(device, backend, shape, data, 0, true, true,
           "cumsum_axis0_exclusive_reverse");
         rc != 0) {
       return rc;
@@ -233,13 +248,13 @@ int main() {
     const Shape                shape = {3, 5};
     const std::vector<int32_t> data  = {
       1, -2, 3, -4, 5, 6, 7, -8, 9, 10, -11, 12, 13, -14, 15};
-    if (int rc = run_cumsum_int_case(backend, shape, data, -1, true, false,
-          "cumsum_int32_axis_neg1_exclusive");
+    if (int rc = run_cumsum_int_case(device, backend, shape, data, -1, true,
+          false, "cumsum_int32_axis_neg1_exclusive");
         rc != 0) {
       return rc;
     }
     if (int rc = run_cumsum_int_case(
-          backend, shape, data, 0, false, false, "cumsum_int32_axis0");
+          device, backend, shape, data, 0, false, false, "cumsum_int32_axis0");
         rc != 0) {
       return rc;
     }

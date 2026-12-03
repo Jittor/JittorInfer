@@ -20,7 +20,7 @@ static bool almost_equal(
   return true;
 }
 
-int test_batched_mat_mul(Backend &backend) {
+int test_batched_mat_mul(const forch::Device &device, Backend &backend) {
   // batch=2, M=2, K=3, N=2
   Shape a_shape   = {1, 2, 2, 3};
   Shape b_shape   = {2, 1, 3, 2};
@@ -87,7 +87,14 @@ int test_batched_mat_mul(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "batched_mat_mul: compile/load failed: " << e.what()
               << std::endl;
@@ -104,7 +111,7 @@ int test_batched_mat_mul(Backend &backend) {
     return 3;
   }
 
-  auto out_tensor = outputs.get(std::string("y_bmm"));
+  auto out_tensor = outputs.get(std::string("y_bmm")) | forch::to_host(backend);
   if (out_tensor.shape() != out_shape) {
     std::cerr << "batched_mat_mul: runtime output shape mismatch" << std::endl;
     return 4;
@@ -120,10 +127,11 @@ int test_batched_mat_mul(Backend &backend) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
-  int r = test_batched_mat_mul(backend);
+  int r = test_batched_mat_mul(device, backend);
   if (r != 0) {
     return r;
   }

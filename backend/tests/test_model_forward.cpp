@@ -27,12 +27,12 @@
 ///
 /// **所有别的参数都取自
 /// config**：采样（temperature/top_p/top_k/seed/max_new_tokens）
-/// 与尺寸（max_num_request/n_context/max_num_batched_tokens）都走
+/// 与尺寸（decode_num_seqs/n_context/prefill_graph_num_tokens）都走
 /// `bin::Config`，所以这里的 图与 server 完全同形，跑出来的 token 可以直接和
 /// server 对拍。要换参数就换 config （或写一份 /tmp 的副本），别再加 flag。
 ///
 /// 脚本只用 **slot 0**，其余槽留空——`step()` 要求给出整个槽池的视图（cache/mask
-/// 按整池建索引，槽数必须 == max_num_request）。
+/// 按整池建索引，槽数必须 == decode_num_seqs）。
 ///
 /// `--graph NAME` = **只跑这一张图**（单图冒烟：把 ids
 /// 喂完就停，看路径/耗时/logits，
@@ -65,14 +65,14 @@ namespace {
 // and per-slot limit must be evaluated together, as in the scheduler.
 std::pair<int64_t, int64_t> pick_forward_graph(
   std::span<const finer::engine::GraphInfo> graphs, int64_t want,
-  const std::string &name = {}) {
+  finer::engine::GraphKind kind, const std::string &name = {}) {
   if (want <= 0)
     throw std::invalid_argument(
       "graph selection requires positive token count");
   int64_t best = -1, take = 0;
   for (size_t i = 0; i < graphs.size(); ++i) {
     const auto &g = graphs[i];
-    if (!name.empty() && g.name != name)
+    if (name.empty() ? !g.supports(kind) : g.name != name)
       continue;
     if (!g.produces_logits || g.max_total_tokens <= 0)
       continue;
@@ -104,9 +104,9 @@ using finer::engine::StepOutput;
 struct Args {
   std::string          config;
   std::vector<int64_t> ids;
-  std::string          graph; // 非空 = 只喂这张图（单图冒烟）
+  std::string          graph;          // 非空 = 只喂这张图（单图冒烟）
   int64_t              print_topk = 5; // 0 = 不打候选
-  std::string          json_out; // 非空 = 结果落盘（ids + 每步）
+  std::string          json_out;       // 非空 = 结果落盘（ids + 每步）
 };
 
 [[noreturn]] void usage(const char *argv0) {
@@ -203,7 +203,7 @@ int main(int argc, char **argv) {
   const auto   &srv      = bin_cfg.server;
   const int64_t prompt_n = static_cast<int64_t>(args.ids.size());
   // step() 的 slots 必须覆盖整个槽池（cache/mask 按池建索引）；只用 slot 0。
-  const size_t slots_n = static_cast<size_t>(ec.max_num_request);
+  const size_t slots_n = static_cast<size_t>(ec.decode_num_seqs());
   if (prompt_n + srv.max_new_tokens > ec.n_context)
     spdlog::warn("[debug] prompt({}) + max_new_tokens({}) 超出 n_context({})，"
                  "生成会在上下文用尽处被图拒绝",
@@ -211,9 +211,9 @@ int main(int argc, char **argv) {
 
   spdlog::info("[debug] model={} bs={} n_context={} prefill_chunk={} prompt={} "
                "max_new={} temperature={} top_p={} top_k={} seed={}",
-    bin_cfg.model.string(), ec.max_num_request, ec.n_context,
-    ec.max_num_batched_tokens, prompt_n, srv.max_new_tokens, srv.temperature,
-    srv.top_p, srv.top_k, srv.seed);
+    bin_cfg.model.string(), ec.decode_num_seqs(), ec.n_context,
+    ec.prefill_graph_num_tokens(), prompt_n, srv.max_new_tokens,
+    srv.temperature, srv.top_p, srv.top_k, srv.seed);
 
   if (ec.tp.world_size() != 1)
     throw std::invalid_argument("test_model_forward is single-rank; use "
@@ -259,8 +259,8 @@ int main(int argc, char **argv) {
   int64_t    cursor = admit.cache_hint_len;
   StepOutput out;
   while (cursor < prompt_n) {
-    const auto [gi, take] =
-      pick_forward_graph(infos, prompt_n - cursor, args.graph);
+    const auto [gi, take] = pick_forward_graph(
+      infos, prompt_n - cursor, finer::engine::GraphKind::Prefill, args.graph);
     const auto                 t0 = std::chrono::steady_clock::now();
     const std::vector<int64_t> chunk(
       args.ids.begin() + cursor, args.ids.begin() + cursor + take);
@@ -312,7 +312,8 @@ int main(int argc, char **argv) {
     }
     generated.push_back(next);
 
-    const auto            gi = pick_forward_graph(infos, 1, args.graph).first;
+    const auto gi =
+      pick_forward_graph(infos, 1, finer::engine::GraphKind::Decode).first;
     const auto            t0 = std::chrono::steady_clock::now();
     std::vector<SlotStep> steps(slots_n); // slot 0 活跃，其余空
     steps[0] = {cursor, std::span<const int64_t>(&generated.back(), 1)};

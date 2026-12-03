@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -199,9 +200,9 @@ static bool topk_pair_consistent(const std::vector<float> &data,
   return true;
 }
 
-static int run_topk_case(Backend &backend, const Shape &shape,
-  const std::vector<float> &data, int64_t k, int64_t dim, bool sorted,
-  TopKPorts ports, const char *case_name) {
+static int run_topk_case(const forch::Device &device, Backend &backend,
+  const Shape &shape, const std::vector<float> &data, int64_t k, int64_t dim,
+  bool sorted, TopKPorts ports, const char *case_name) {
 
   std::cout << "  [" << case_name << "] shape=";
   for (size_t i = 0; i < shape.size(); ++i) {
@@ -245,7 +246,14 @@ static int run_topk_case(Backend &backend, const Shape &shape,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -266,10 +274,15 @@ static int run_topk_case(Backend &backend, const Shape &shape,
   auto host_data = data;
   auto in_tensor =
     op::load_from_vector(std::move(host_data), shape).set_name(input_name);
-  auto run_outputs = graph.run({in_tensor});
+  auto                  run_outputs = graph.run({in_tensor});
+  std::optional<Tensor> host_vals, host_idxs;
+  if (with_vals)
+    host_vals = run_outputs.get(val_name) | to_host(backend);
+  if (with_idxs)
+    host_idxs = run_outputs.get(idx_name) | to_host(backend);
 
   if (with_vals) {
-    auto out_tensor = run_outputs.get(val_name);
+    auto out_tensor = *host_vals;
     if (out_tensor.shape() != expected) {
       std::cerr << case_name << ": values shape mismatch at runtime"
                 << std::endl;
@@ -295,7 +308,7 @@ static int run_topk_case(Backend &backend, const Shape &shape,
   }
 
   if (with_idxs) {
-    auto out_tensor = run_outputs.get(idx_name);
+    auto out_tensor = *host_idxs;
     if (out_tensor.shape() != expected) {
       std::cerr << case_name << ": indices shape mismatch at runtime"
                 << std::endl;
@@ -320,8 +333,8 @@ static int run_topk_case(Backend &backend, const Shape &shape,
 
   // 双端口且 sorted 时,校验 values/indices 来自同一次 TopK(自洽性)。
   if (ports == TopKPorts::Both && sorted) {
-    auto         vals_t   = run_outputs.get(val_name);
-    auto         idxs_t   = run_outputs.get(idx_name);
+    auto         vals_t   = *host_vals;
+    auto         idxs_t   = *host_idxs;
     const float *vals_ptr = reinterpret_cast<const float *>(vals_t.get_data());
     const int64_t *idxs_ptr =
       reinterpret_cast<const int64_t *>(idxs_t.get_data());
@@ -337,29 +350,30 @@ static int run_topk_case(Backend &backend, const Shape &shape,
 }
 
 /// 同一份输入分别跑 Both 与单端口(端口同源于一个共享 TopKNode)。
-static int run_all_ports(Backend &backend, const Shape &shape,
-  const std::vector<float> &data, int64_t k, int64_t dim, bool sorted,
-  const char *tag) {
+static int run_all_ports(const forch::Device &device, Backend &backend,
+  const Shape &shape, const std::vector<float> &data, int64_t k, int64_t dim,
+  bool sorted, const char *tag) {
   int r;
   if ((r = run_topk_case(
-         backend, shape, data, k, dim, sorted, TopKPorts::Both, tag))
+         device, backend, shape, data, k, dim, sorted, TopKPorts::Both, tag))
     != 0) {
     return r;
   }
   const auto vals_only = std::string(tag) + "_vals_only";
-  if ((r = run_topk_case(backend, shape, data, k, dim, sorted,
+  if ((r = run_topk_case(device, backend, shape, data, k, dim, sorted,
          TopKPorts::Values, vals_only.c_str()))
     != 0) {
     return r;
   }
   const auto idx_only = std::string(tag) + "_idx_only";
-  return run_topk_case(
-    backend, shape, data, k, dim, sorted, TopKPorts::Indices, idx_only.c_str());
+  return run_topk_case(device, backend, shape, data, k, dim, sorted,
+    TopKPorts::Indices, idx_only.c_str());
 }
 
 /// 双端口拓扑用例:values 端口先被下游 op 消费,再与 indices 端口一起输出
 /// (端口作为中间值喂给其它算子)。
-static int test_port_as_intermediate(Backend &backend) {
+static int test_port_as_intermediate(
+  const forch::Device &device, Backend &backend) {
   const Shape              shape = {4};
   const std::vector<float> data  = {4.0F, 1.0F, 3.0F, 2.0F};
   auto                     input =
@@ -374,7 +388,14 @@ static int test_port_as_intermediate(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "port_inter: compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -384,8 +405,8 @@ static int test_port_as_intermediate(Backend &backend) {
   auto in_tensor = op::load_from_vector(std::move(host_data), shape)
                      .set_name("port_inter_input");
   auto outputs = graph.run({in_tensor});
-  auto vals_t  = outputs.get("port_inter_values");
-  auto idxs_t  = outputs.get("port_inter_indices");
+  auto vals_t  = outputs.get("port_inter_values") | forch::to_host(backend);
+  auto idxs_t  = outputs.get("port_inter_indices") | forch::to_host(backend);
   if (!topk_pair_consistent(data, shape, 2, 0,
         reinterpret_cast<const float *>(vals_t.get_data()),
         reinterpret_cast<const int64_t *>(idxs_t.get_data()))) {
@@ -399,7 +420,7 @@ static int test_port_as_intermediate(Backend &backend) {
 /// builder 复用回归:同一个 builder 对象在同一张图里调用两次,两次必须
 /// 各自以自己的输入物化(修复前共享 node,第二次的输入会被第一次的
 /// 静默替换,后端按 node 指针去重)。
-static int test_builder_reuse(Backend &backend) {
+static int test_builder_reuse(const forch::Device &device, Backend &backend) {
   const Shape shape = {4};
 
   auto in_a = op::create_input(shape, DType::FP32).set_name("reuse_a");
@@ -416,7 +437,14 @@ static int test_builder_reuse(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "builder_reuse: compile/load failed: " << e.what()
               << std::endl;
@@ -432,11 +460,11 @@ static int test_builder_reuse(Backend &backend) {
     op::load_from_vector(std::vector<float>(data1), shape).set_name("reuse_a");
   auto b_t =
     op::load_from_vector(std::vector<float>(data2), shape).set_name("reuse_b");
-  auto        outputs = graph.run(TensorList{a_t, b_t});
-  const auto *v1 =
-    reinterpret_cast<const float *>(outputs.get("reuse_vals1").get_data());
-  const auto *v2 =
-    reinterpret_cast<const float *>(outputs.get("reuse_vals2").get_data());
+  auto outputs          = graph.run(TensorList{a_t, b_t});
+  auto host_reuse_vals1 = outputs.get("reuse_vals1") | forch::to_host(backend);
+  const auto *v1 = reinterpret_cast<const float *>(host_reuse_vals1.get_data());
+  auto host_reuse_vals2 = outputs.get("reuse_vals2") | forch::to_host(backend);
+  const auto *v2 = reinterpret_cast<const float *>(host_reuse_vals2.get_data());
 
   if (!almost_equal(v1, exp1.data(), exp1.size())
     || !almost_equal(v2, exp2.data(), exp2.size())) {
@@ -449,14 +477,15 @@ static int test_builder_reuse(Backend &backend) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   std::cout << "--- 1D tests ---" << std::endl;
   {
     const Shape              shape = {6};
     const std::vector<float> data  = {5.0F, 2.0F, 8.0F, 1.0F, 9.0F, 3.0F};
-    if (int r = run_all_ports(backend, shape, data, /*k=*/3, /*dim=*/0,
+    if (int r = run_all_ports(device, backend, shape, data, /*k=*/3, /*dim=*/0,
           /*sorted=*/true, "topk_1d");
         r != 0) {
       return r;
@@ -474,7 +503,7 @@ int main() {
       2.0F,
       9.0F,
     };
-    if (int r = run_all_ports(backend, shape, data, /*k=*/2, /*dim=*/1,
+    if (int r = run_all_ports(device, backend, shape, data, /*k=*/2, /*dim=*/1,
           /*sorted=*/true, "topk_2d_dim1");
         r != 0) {
       return r;
@@ -498,7 +527,7 @@ int main() {
       -1.0F,
       3.0F,
     };
-    if (int r = run_all_ports(backend, shape, data, /*k=*/2, /*dim=*/1,
+    if (int r = run_all_ports(device, backend, shape, data, /*k=*/2, /*dim=*/1,
           /*sorted=*/true, "topk_3d_dim1");
         r != 0) {
       return r;
@@ -516,7 +545,7 @@ int main() {
       2.0F,
       9.0F,
     };
-    if (int r = run_all_ports(backend, shape, data, /*k=*/2, /*dim=*/-1,
+    if (int r = run_all_ports(device, backend, shape, data, /*k=*/2, /*dim=*/-1,
           /*sorted=*/true, "topk_neg_dim");
         r != 0) {
       return r;
@@ -527,18 +556,18 @@ int main() {
   {
     const Shape              shape = {3};
     const std::vector<float> data  = {3.0F, 1.0F, 2.0F};
-    if (int r = run_all_ports(backend, shape, data, /*k=*/3, /*dim=*/0,
+    if (int r = run_all_ports(device, backend, shape, data, /*k=*/3, /*dim=*/0,
           /*sorted=*/true, "topk_k_eq_dim");
         r != 0) {
       return r;
     }
   }
 
-  if (int r = test_port_as_intermediate(backend); r != 0) {
+  if (int r = test_port_as_intermediate(device, backend); r != 0) {
     return r;
   }
 
-  if (int r = test_builder_reuse(backend); r != 0) {
+  if (int r = test_builder_reuse(device, backend); r != 0) {
     return r;
   }
 

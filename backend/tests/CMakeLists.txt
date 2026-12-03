@@ -1,7 +1,19 @@
 # Every source is a standalone test or manual NPU harness. CONFIGURE_DEPENDS
 # makes the next build discover newly added files without editing this list.
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
-set(HOST_TESTS test_runner_contract test_model_tp test_prefix_cache test_scheduler_preemption test_attention_contract)
+# Host tests, one per component: no NPU, run by ctest.
+set(HOST_TESTS
+  test_attention_contract
+  test_draft_kv_ring
+  test_gdn_snapshots
+  test_gdn_speculative
+  test_joint_cache
+  test_model_tp
+  test_prefix_cache
+  test_runner_contract
+  test_sampling
+  test_scheduler_preemption
+  test_speculative_sampling)
 
 foreach(SRC_FILE IN LISTS TEST_SOURCES)
   get_filename_component(TARGET_NAME "${SRC_FILE}" NAME_WE)
@@ -17,3 +29,8 @@ foreach(SRC_FILE IN LISTS TEST_SOURCES)
 endforeach()
 
 target_link_libraries(test_model_serving PRIVATE MPI::MPI_CXX)
+
+target_link_libraries(test_qwen35_prefix PRIVATE MPI::MPI_CXX)
+target_link_libraries(test_qwen35_prefill PRIVATE MPI::MPI_CXX)
+target_link_libraries(bench_qwen35_decode PRIVATE MPI::MPI_CXX)
+target_link_libraries(test_spec_bench PRIVATE MPI::MPI_CXX)

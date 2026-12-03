@@ -3,6 +3,8 @@ target_sources(forch-ge PRIVATE
   cast.cpp
   cat.cpp
   collective.cpp
+  conv2d.cpp
+  gelu.cpp
   common.cpp
   cumsum.cpp
   div.cpp
@@ -12,6 +14,7 @@ target_sources(forch-ge PRIVATE
   fused_infer_attention.cpp
   grouped_mat_mul.cpp
   index_select.cpp
+  layer_norm.cpp
   mat_mul.cpp
   matrix_triangular_solve.cpp
   moe_finalize_routing.cpp
@@ -19,6 +22,7 @@ target_sources(forch-ge PRIVATE
   moe_init_routing.cpp
   one_hot.cpp
   permute.cpp
+  chunk_gated_delta_rule.cpp
   recurrent_gated_delta_rule.cpp
   reduce.cpp
   repeat.cpp
@@ -28,6 +32,7 @@ target_sources(forch-ge PRIVATE
   rsqrt.cpp
   scatter_elements.cpp
   scatter_update.cpp
+  scatter_nd_update.cpp
   select.cpp
   sigmoid.cpp
   slice.cpp

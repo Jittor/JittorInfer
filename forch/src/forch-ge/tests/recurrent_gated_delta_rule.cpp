@@ -2,6 +2,7 @@
 #include "forch/backend/forch-ge.hpp"
 #include "forch/forch.hpp"
 #include "forch/ops/const.hpp"
+#include "forch/ops/function.hpp"
 #include "forch/ops/input.hpp"
 
 #include <cmath>
@@ -10,6 +11,7 @@
 #include <exception>
 #include <iostream>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -285,8 +287,8 @@ static Shape state_shape(int64_t block_num) {
 // ---------------------------------------------------------------------------
 enum class Ports { Both, OutOnly, StateOnly };
 
-static int run_rgdr_case(
-  Backend &backend, const CaseSpec &spec, Ports ports = Ports::Both) {
+static int run_rgdr_case(const forch::Device &device, Backend &backend,
+  const CaseSpec &spec, Ports ports = Ports::Both) {
   const auto data = make_case_data(spec);
 
   const auto in = [&](const char *suffix) {
@@ -363,7 +365,14 @@ static int run_rgdr_case(
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << spec.name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -413,12 +422,17 @@ static int run_rgdr_case(
     run_inputs.push_back(i32_tensor(data.accepted, {data.batch}, accept_name));
   }
 
-  auto outputs = graph.run(run_inputs);
+  auto                  outputs = graph.run(run_inputs);
+  std::optional<Tensor> host_out, host_state;
+  if (ports == Ports::Both || ports == Ports::OutOnly)
+    host_out = outputs.get(out_tag) | to_host(backend);
+  if (ports == Ports::Both || ports == Ports::StateOnly)
+    host_state = outputs.get(state_tag) | to_host(backend);
 
-  auto check_bf16_output = [&](const std::string &tag, const Shape &shape,
+  auto check_bf16_output = [&](const Tensor &out_tensor, const std::string &tag,
+                             const Shape              &shape,
                              const std::vector<float> &expected, float abs_tol,
                              float rel_tol) {
-    auto out_tensor = outputs.get(tag);
     if (out_tensor.shape() != shape || out_tensor.dtype() != DType::BF16) {
       std::cerr << spec.name << ": " << tag << " runtime shape/dtype mismatch"
                 << std::endl;
@@ -439,15 +453,16 @@ static int run_rgdr_case(
 
   // out(bf16):需求给相对误差 ≤ 2e-2;近零元素用 1e-3 绝对下限兜底
   if (ports == Ports::Both || ports == Ports::OutOnly) {
-    if (!check_bf16_output(out_tag, out_shape(data.t), ref_out, 1e-3F, 2e-2F)) {
+    if (!check_bf16_output(
+          *host_out, out_tag, out_shape(data.t), ref_out, 1e-3F, 2e-2F)) {
       return 3;
     }
   }
   // ref_state(bf16) vs fp32 参考:需求误差 ≤ 1e-3,另留 bf16 ulp(≈0.4%)
   // 的相对余量,容许量化边界上的 1 ulp 翻转
   if (ports == Ports::Both || ports == Ports::StateOnly) {
-    if (!check_bf16_output(
-          state_tag, state_shape(spec.block_num), ref_state, 1e-3F, 4e-3F)) {
+    if (!check_bf16_output(*host_state, state_tag, state_shape(spec.block_num),
+          ref_state, 1e-3F, 4e-3F)) {
       return 4;
     }
   }
@@ -458,8 +473,8 @@ static int run_rgdr_case(
 
 // ---------------------------------------------------------------------------
 /// 两步连续调用状态接力:同一张图跑两遍,第二遍的 state 输入直接用第一遍
-/// 的设备端 ref_state 输出(GERuntime → GERuntime 的真实接力)。
-static int test_two_step_chain(Backend &backend) {
+/// 的 Host runtime ref_state 输出(GERuntime → GERuntime 的真实接力)。
+static int test_two_step_chain(const forch::Device &device, Backend &backend) {
   const CaseSpec spec{"two_step", /*seq_lens=*/{2}, /*indices=*/{1, 1},
     /*block_num=*/2, /*with_g=*/false, /*with_accepted=*/false,
     /*accepted=*/{}, /*seed=*/7};
@@ -511,7 +526,14 @@ static int test_two_step_chain(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "two_step: compile/load failed: " << e.what() << std::endl;
     return 1;
@@ -552,13 +574,13 @@ static int test_two_step_chain(Backend &backend) {
     step1.indices.data(), nullptr, nullptr, step1.batch, spec.block_num, kScale,
     ref_out1.data(), ref_state1.data());
 
-  auto outputs1 = graph.run(make_inputs(step1));
+  auto outputs1    = graph.run(make_inputs(step1));
+  auto host_out1   = outputs1.get(out_tag) | to_host(backend);
+  auto host_state1 = outputs1.get(state_tag) | to_host(backend);
 
-  auto check = [&](const Backend::Graph::Output &outputs,
-                 const std::string &tag, const Shape &shape,
-                 const std::vector<float> &expected, float abs_tol,
-                 float rel_tol) {
-    auto out_tensor = outputs.get(tag);
+  auto check = [&](const Tensor &out_tensor, const std::string &tag,
+                 const Shape &shape, const std::vector<float> &expected,
+                 float abs_tol, float rel_tol) {
     if (out_tensor.shape() != shape || out_tensor.dtype() != DType::BF16) {
       std::cerr << "two_step: " << tag << " runtime shape/dtype mismatch"
                 << std::endl;
@@ -577,10 +599,10 @@ static int test_two_step_chain(Backend &backend) {
     return true;
   };
 
-  if (!check(outputs1, out_tag, out_shape(step1.t), ref_out1, 1e-3F, 2e-2F)) {
+  if (!check(host_out1, out_tag, out_shape(step1.t), ref_out1, 1e-3F, 2e-2F)) {
     return 2;
   }
-  if (!check(outputs1, state_tag, state_shape(spec.block_num), ref_state1,
+  if (!check(host_state1, state_tag, state_shape(spec.block_num), ref_state1,
         1e-3F, 4e-3F)) {
     return 3;
   }
@@ -589,7 +611,7 @@ static int test_two_step_chain(Backend &backend) {
   {
     const size_t    block0_elems = static_cast<size_t>(kNv * kDv * kDk);
     const uint16_t *ptr =
-      reinterpret_cast<const uint16_t *>(outputs1.get(state_tag).get_data());
+      reinterpret_cast<const uint16_t *>(host_state1.get_data());
     for (size_t i = 0; i < block0_elems; ++i) {
       if (bf16_to_fp32(ptr[i]) != state0[i]) {
         std::cerr << "two_step: untouched state block 0 was modified at " << i
@@ -599,11 +621,11 @@ static int test_two_step_chain(Backend &backend) {
     }
   }
 
-  // step2:state 输入直接取 step1 的设备端 ref_state(改名匹配输入占位)
+  // step2:state 输入直接取 step1 的 Host runtime ref_state(改名匹配输入占位)
   const CaseSpec spec2{"two_step2", /*seq_lens=*/{2}, /*indices=*/{1, 1},
     /*block_num=*/2, false, false, {}, /*seed=*/8};
   auto           step2          = make_case_data(spec2, ref_state1);
-  auto           state_in_value = outputs1.get(state_tag).set_name(state_name);
+  auto           state_in_value = host_state1.set_name(state_name);
 
   auto inputs2     = make_inputs(step2);
   bool state_found = false;
@@ -626,11 +648,13 @@ static int test_two_step_chain(Backend &backend) {
     step2.indices.data(), nullptr, nullptr, step2.batch, spec.block_num, kScale,
     ref_out2.data(), ref_state2.data());
 
-  auto outputs2 = graph.run(inputs2);
-  if (!check(outputs2, out_tag, out_shape(step2.t), ref_out2, 1e-3F, 2e-2F)) {
+  auto outputs2    = graph.run(inputs2);
+  auto host_out2   = outputs2.get(out_tag) | to_host(backend);
+  auto host_state2 = outputs2.get(state_tag) | to_host(backend);
+  if (!check(host_out2, out_tag, out_shape(step2.t), ref_out2, 1e-3F, 2e-2F)) {
     return 6;
   }
-  if (!check(outputs2, state_tag, state_shape(spec.block_num), ref_state2,
+  if (!check(host_state2, state_tag, state_shape(spec.block_num), ref_state2,
         1e-3F, 4e-3F)) {
     return 7;
   }
@@ -697,11 +721,12 @@ static int test_invalid_inputs() {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   // 必测:B=1 L=1
-  if (int rc = run_rgdr_case(backend,
+  if (int rc = run_rgdr_case(device, backend,
         {"b1_l1", /*seq_lens=*/{1}, /*indices=*/{0}, /*block_num=*/1, false,
           false, {}, /*seed=*/1});
       rc != 0) {
@@ -709,7 +734,7 @@ int main() {
   }
 
   // 必测:B=4 变长 {1,2,3,1}(常规 varlen:每序列一个 block)
-  if (int rc = run_rgdr_case(backend,
+  if (int rc = run_rgdr_case(device, backend,
         {"b4_varlen", {1, 2, 3, 1}, {0, 1, 1, 2, 2, 2, 3}, 4, false, false, {},
           2});
       rc != 0) {
@@ -717,7 +742,7 @@ int main() {
   }
 
   // 必测:indices 乱序(非恒等映射,同一 block 被多个 token 命中)
-  if (int rc = run_rgdr_case(backend,
+  if (int rc = run_rgdr_case(device, backend,
         {"shuffled_indices", {1, 2, 3, 1}, {5, 2, 2, 0, 4, 4, 1}, 6, false,
           false, {}, 3});
       rc != 0) {
@@ -725,7 +750,7 @@ int main() {
   }
 
   // 必测:g 非零衰减
-  if (int rc = run_rgdr_case(backend,
+  if (int rc = run_rgdr_case(device, backend,
         {"g_decay", {1, 2, 3, 1}, {0, 1, 1, 2, 2, 2, 3}, 4, true, false, {},
           4});
       rc != 0) {
@@ -733,7 +758,7 @@ int main() {
   }
 
   // num_accepted_tokens(MTP 语义)+ g 同时在场
-  if (int rc = run_rgdr_case(backend,
+  if (int rc = run_rgdr_case(device, backend,
         {"num_accepted", {2, 1, 3}, {3, 3, 1, 5, 2, 2}, 6, true, true,
           {2, 1, 3}, 5});
       rc != 0) {
@@ -741,19 +766,19 @@ int main() {
   }
 
   // 单端口消费(端口同源于一个共享节点)
-  if (int rc = run_rgdr_case(backend,
+  if (int rc = run_rgdr_case(device, backend,
         {"out_only", {1}, {0}, 1, false, false, {}, 11}, Ports::OutOnly);
       rc != 0) {
     return rc;
   }
-  if (int rc = run_rgdr_case(backend,
+  if (int rc = run_rgdr_case(device, backend,
         {"state_only", {1}, {0}, 1, false, false, {}, 12}, Ports::StateOnly);
       rc != 0) {
     return rc;
   }
 
   // 必测:两步连续调用状态接力
-  if (int rc = test_two_step_chain(backend); rc != 0) {
+  if (int rc = test_two_step_chain(device, backend); rc != 0) {
     return rc;
   }
 

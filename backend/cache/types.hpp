@@ -24,6 +24,7 @@ enum class AttentionType {
   TND,       // Compact queries, cumulative query lengths and a block table.
   BSND,      // Slot-ordered queries and contiguous per-slot KV storage.
   PagedBSND, // Slot-ordered queries and page-addressed KV storage.
+  TokenBSND, // Compact queries as single-token batches over block-addressed KV.
 };
 
 // One borrowed token span per slot, excluding padding. Empty means no advance;

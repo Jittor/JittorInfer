@@ -171,13 +171,14 @@ struct Qwen35MoeDecoderLayer : public forch::nn::Module {
 
   forch::Tensor forward(forch::Tensor hidden, const Qwen35CacheView &caches,
     std::pair<forch::Tensor, forch::Tensor> position_embeddings,
-    const ForwardInputs &in, bool fused_gdn) const {
+    const ForwardInputs &in, const cache::GDNInputs &gdn,
+    bool fused_gdn) const {
     auto attn_residual = hidden;
     auto h             = input_layernorm->forward(hidden);
     if (is_full_attention)
       h = self_attn->forward(h, std::move(position_embeddings), *caches.kv, in);
     else
-      h = linear_attn->forward(h, *caches.gdn, *in.gdn, fused_gdn);
+      h = linear_attn->forward(h, *caches.gdn, gdn, fused_gdn);
     h = forch::op::add(h, attn_residual);
 
     auto mlp_residual = h;
@@ -217,15 +218,19 @@ struct Qwen35MoeTextModel : public forch::nn::Module {
     rotary_emb = register_loadable("rotary_emb", Qwen35RotaryEmbedding(config));
   }
 
-  forch::Tensor forward(const ForwardInputs &in,
-    const std::vector<Qwen35CacheView> &caches, bool fused_gdn) const {
+  forch::Tensor forward(const ForwardInputs &in, const cache::GDNInputs &gdn,
+    const std::vector<Qwen35CacheView> &caches, bool fused_gdn,
+    const LayerHook &on_layer = {}) const {
     if (caches.size() < layers->size())
       throw forch::exception("qwen3.5: missing layer caches");
     auto hidden_states       = embed_tokens->forward(in.input_ids);
     auto position_embeddings = rotary_emb->forward(in.position_ids);
-    for (size_t i = 0; i < layers->size(); ++i)
+    for (size_t i = 0; i < layers->size(); ++i) {
       hidden_states = (*layers)[i]->forward(
-        hidden_states, caches[i], position_embeddings, in, fused_gdn);
+        hidden_states, caches[i], position_embeddings, in, gdn, fused_gdn);
+      if (on_layer)
+        on_layer(static_cast<int64_t>(i), hidden_states);
+    }
 
     return norm->forward(hidden_states);
   }
@@ -241,9 +246,9 @@ struct Qwen35MoeModel : public forch::nn::Module {
       "language_model", Qwen35MoeTextModel(config, engine_config));
   }
 
-  forch::Tensor forward(const ForwardInputs &in,
+  forch::Tensor forward(const ForwardInputs &in, const cache::GDNInputs &gdn,
     const std::vector<Qwen35CacheView> &caches, bool fused_gdn) const {
-    return language_model->forward(in, caches, fused_gdn);
+    return language_model->forward(in, gdn, caches, fused_gdn);
   }
 };
 
@@ -262,8 +267,10 @@ struct Qwen35MoeForCausalLM : public forch::nn::Module {
   }
 
   forch::op::TopKOutputs forward(const ForwardInputs &in,
-    const std::vector<Qwen35CacheView> &caches, bool fused_gdn) const {
-    return lm_head->forward(model->forward(in, caches, fused_gdn));
+    const cache::GDNInputs &gdn, const std::vector<Qwen35CacheView> &caches,
+    bool fused_gdn) const {
+    return lm_head->forward(select_output_hidden(
+      model->forward(in, gdn, caches, fused_gdn), in.output_indices));
   }
 };
 

@@ -162,11 +162,12 @@ double exact_int_limit(DType dt) {
 }
 
 struct Ctx {
-  Backend     &backend;
-  DType        dt;
-  ProcessGroup group;
-  int64_t      hidden;
-  FeedArena   &arena;
+  const forch::Device &device;
+  Backend             &backend;
+  DType                dt;
+  ProcessGroup         group;
+  int64_t              hidden;
+  FeedArena           &arena;
 
   int64_t rank() const {
     return group.rank_id();
@@ -198,7 +199,14 @@ int align_case(const char *name, Ctx &ctx, const TensorList &feed, TP build_tp,
   auto graph = ctx.backend.build(gir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        ctx.device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        ctx.device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::printf("  %-32s COMPILE-FAIL %s\n", name, e.what());
     return 2;
@@ -206,8 +214,8 @@ int align_case(const char *name, Ctx &ctx, const TensorList &feed, TP build_tp,
 
   try {
     auto   res = graph.run(feed);
-    Tensor got = res.get("tp");
-    Tensor ref = res.get("rf");
+    Tensor got = res.get("tp") | forch::to_host(ctx.backend);
+    Tensor ref = res.get("rf") | forch::to_host(ctx.backend);
     if (got.shape() != outs[0].shape() || ref.shape() != outs[1].shape()
       || got.dtype() != ctx.dt || ref.dtype() != ctx.dt
       || outs[0].dtype() != ctx.dt || outs[1].dtype() != ctx.dt) {
@@ -637,10 +645,10 @@ int main(int argc, char **argv) {
 
   // Explicit Options rather than the default constructor, so the programmatic
   // path stays exercised; collectives.cpp covers the environment one.
-  forch::GEBackend backend_impl(
-    forch::AscendDevice::from_env(), forch::GEBackend::Options::from_env());
-  Backend   backend = backend_impl;
-  FeedArena arena;
+  auto             device = forch::AscendDevice::from_env();
+  forch::GEBackend backend_impl(device, forch::GEBackend::Options::from_env());
+  Backend          backend = backend_impl;
+  FeedArena        arena;
 
   int total = 0, passed = 0, skipped = 0, failed = 0;
 
@@ -664,7 +672,7 @@ int main(int argc, char **argv) {
         continue;
       }
     }
-    Ctx       ctx{backend, dt, group, hidden, arena};
+    Ctx       ctx{device, backend, dt, group, hidden, arena};
     const int rc = c.fn(ctx);
     if (rc == 0) {
       ++passed;

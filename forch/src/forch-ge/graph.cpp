@@ -14,6 +14,7 @@
 #include "forch/ops/runtime.hpp"
 
 #include "../graph.hpp"
+#include <exception>
 
 // Forch-ge Header
 #include "forch-ge-common.hpp"
@@ -63,17 +64,6 @@ const char *const_lifecycle_str(GEBackend::GEBuildOptions::ConstLifecycle lc) {
   return "session";
 }
 
-std::string format_host_input_indexes(const std::vector<int64_t> &indexes) {
-  std::string result;
-  for (size_t i = 0; i < indexes.size(); ++i) {
-    if (i > 0) {
-      result += ';';
-    }
-    result += std::to_string(indexes[i]);
-  }
-  return result;
-}
-
 } // namespace
 
 GEBackend::GEGraph::GEGraph(std::shared_ptr<Impl> impl)
@@ -93,7 +83,7 @@ GEBackend::GEGraph::Impl::~Impl() {
       ge_backend.impl()->unload_graph(this);
     }
   } catch (const std::exception &e) {
-    logger()->error("Failed to unload GE graph");
+    logger()->error("Failed to unload GE graph: {}", e.what());
   }
 }
 
@@ -102,7 +92,6 @@ namespace detail {
 struct GEGraphBuilder : public op::Visitor {
   EsCGraphBuilder          *builder;
   GEBackend::GEGraph::Impl *graph;
-  std::vector<int64_t>      auto_H2D_copy_input_indexes;
 
   /// 已物化的多输出节点 → 全部输出 holders。按 node 指针去重,
   /// 保证同一逻辑节点(如同一 TopK)每图只调一次底层建图函数。
@@ -183,10 +172,6 @@ struct GEGraphBuilder : public op::Visitor {
   void visit(const op::Input *op, const Tensor &self) override {
     auto input_ge_id = static_cast<int64_t>(graph->input_id_ge_to_forch.size());
     graph->input_id_ge_to_forch.push_back(self);
-
-    if (op->forch_ge_auto_H2D_copy_enabled()) {
-      auto_H2D_copy_input_indexes.push_back(input_ge_id);
-    }
 
     const auto      &shape = op->shape();
     const CDtypeDesc desc  = CDtypeDesc(op->dtype());
@@ -275,8 +260,20 @@ void GEBackend::GEGraph::Impl::compile() {
   ge_backend.impl()->compile_graph(this);
 }
 
-void GEBackend::GEGraph::Impl::load() {
-  ge_backend.impl()->load_graph(this);
+void GEBackend::GEGraph::Impl::load(
+  std::shared_ptr<Device::Buffer> input_buffer,
+  std::shared_ptr<Device::Buffer> output_buffer) {
+  ge_backend.impl()->load_graph(
+    this, std::move(input_buffer), std::move(output_buffer));
+}
+
+Backend::Graph::MemoryRequirements
+GEBackend::GEGraph::Impl::memory_requirements() const {
+  if (ge_state != GEBackendState::COMPILED
+    && ge_state != GEBackendState::LOADED)
+    throw exception("forch-ge: compile graph before querying workspace size");
+  const auto layout = memory_layout();
+  return {layout.input_bytes, layout.output_bytes};
 }
 
 TensorList GEBackend::GEGraph::Impl::run(const TensorList &inputs_unorderd) {
@@ -286,6 +283,7 @@ TensorList GEBackend::GEGraph::Impl::run(const TensorList &inputs_unorderd) {
 GEBackend::GEGraph GEBackend::Impl::build(
   std::shared_ptr<Backend::Impl> backend_impl, const forch::Graph &graph,
   const GEBuildOptions &ge_options) {
+  activate_context();
   auto ge_backend = GEBackend(
     std::static_pointer_cast<GEBackend::Impl>(std::move(backend_impl)));
 
@@ -310,15 +308,11 @@ GEBackend::GEGraph GEBackend::Impl::build(
         + " shim=" + forch_ge_last_error());
     }
   }
-  std::string host_input_indexes_str = ge_options.enable_host_input_indexes
-    ? format_host_input_indexes(builder.auto_H2D_copy_input_indexes)
-    : "";
-  const char *const options[][2]     = {
+  const char *const options[][2] = {
     {"ge.exec.precision_mode_v2",
-          precision_mode_str(ge_options.precision_mode)},
-    {"ge.exec.hostInputIndexes", host_input_indexes_str.c_str()},
+      precision_mode_str(ge_options.precision_mode)},
     {"ge.constLifecycle", const_lifecycle_str(ge_options.const_lifecycle)}};
-  const uint32_t graph_id = graph_cnt++;
+  const uint32_t graph_id = graph_cnt.fetch_add(1, std::memory_order_relaxed);
   detail::shim_check(
     forch_ge_session_add_graph(ge_session, graph_id, builder.builder, options,
       sizeof(options) / sizeof(options[0])),

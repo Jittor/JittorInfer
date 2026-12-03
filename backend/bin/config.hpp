@@ -4,6 +4,7 @@
 #include "../server/config.hpp"
 
 #include <filesystem>
+#include <stdexcept>
 
 namespace finer::bin {
 
@@ -14,28 +15,29 @@ struct Config {
   // optional: engine-specific configuration
   engine::EngineConfig engine;
 
-  // 模型构造选项（不透明 dict）。bin/engine 层不解释其内容，由各模型的
-  // Config 自行定义 schema 并解析 —— vLLM hf-overrides 的模式：部署侧显式
-  // 覆写，避免把单个模型的特例泄漏进通用配置层。
-  // 现有消费者：qwen3.5 的 gdn_param_dtype（fp32|bf16，GDN 标量参数存储
-  // dtype）。
+  // Model-specific static metadata (opaque dict): checkpoint format or
+  // architecture-specific options (e.g. gdn_param_dtype, vision_canvases).
+  // Generic kernel/graph optimization flags belong in engine.optimization.
   nlohmann::json model_options = nlohmann::json::object();
 
-  // server-side config (transport, scheduler limits, generation defaults).
-  // Built from the same JSON; mirrors the engine limits above.
+  // Backend transport, scheduler limits, and fallback sampling defaults.
+  // Always mirrors the engine limits above even when transport/generation
+  // sections are omitted.
   server::ServerConfig server;
 
   Config(const nlohmann::json &j) {
-    model = j["model"].get<std::string>();
+    model = j.at("model").get<std::string>();
     if (j.contains("model_options")) {
-      model_options = j["model_options"];
+      if (!j.at("model_options").is_object())
+        throw std::invalid_argument("model_options must be a JSON object");
+      model_options = j.at("model_options");
     }
     if (j.contains("engine")) {
-      engine = engine::EngineConfig(j["engine"]);
+      if (!j.at("engine").is_object())
+        throw std::invalid_argument("engine must be a JSON object");
+      engine = engine::EngineConfig(j.at("engine"));
     }
-    if (j.contains("server")) {
-      server = server::ServerConfig(j, engine);
-    }
+    server = server::ServerConfig(j, engine);
   }
 };
 

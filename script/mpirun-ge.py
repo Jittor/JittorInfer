@@ -37,7 +37,7 @@ def main():
     if not prefix:
         raise SystemExit("load HMPI's env/setvars.sh first (OPAL_PREFIX)")
 
-    work = Path(tempfile.gettempdir()) / f"finer-mpirun-{os.getuid()}"
+    work = Path(tempfile.mkdtemp(prefix=f"finer-mpirun-{os.getuid()}-"))
     (work / "ascend_work").mkdir(parents=True, exist_ok=True)
     table = work / "rank_table.json"
     forch.write_rank_table(table, devices)

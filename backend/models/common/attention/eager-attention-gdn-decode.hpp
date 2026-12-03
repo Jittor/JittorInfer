@@ -3,12 +3,15 @@
 // and cache write-back are owned by the model, as in the fused GDN adapter.
 #include <cmath>
 #include <forch/ops/cast.hpp>
+#include <forch/ops/cat.hpp>
 #include <forch/ops/const.hpp>
 #include <forch/ops/exp.hpp>
 #include <forch/ops/function.hpp>
+#include <forch/ops/index_select.hpp>
 #include <forch/ops/reduce.hpp>
 #include <forch/ops/repeat.hpp>
 #include <forch/ops/reshape.hpp>
+#include <forch/ops/slice.hpp>
 
 namespace finer::models {
 // One token per slot, state ordered [B, Nv, Dv, Dk]. Keep the recurrence
@@ -59,6 +62,34 @@ inline std::pair<forch::Tensor, forch::Tensor> eager_attention_gdn_decode(
   g    = forch::op::mul(g, valid);
   auto [out, next] = eager_gdr_decode(q, k, v, beta, g, state);
   return {out | forch::op::cast(v.dtype()), next};
+}
+
+inline std::pair<forch::Tensor, forch::Tensor> eager_attention_gdn_prefill(
+  const forch::Tensor &q, const forch::Tensor &k, const forch::Tensor &v,
+  const forch::Tensor &beta, const forch::Tensor &g, const forch::Tensor &state,
+  const forch::Tensor &valid, const forch::Tensor &slots,
+  const forch::Tensor &state_rows) {
+  const auto rows = q.shape()[0], width = slots.shape()[0];
+  auto       compact = [&](const forch::Tensor &x) {
+    return rows == width ? x
+                               : x
+        | forch::op::slice({forch::op::Slice::IntervalFromBegin{width},
+          forch::op::Slice::Ellipsis{}});
+  };
+  // At most one real row per slot. Skip the remaining static padding so it
+  // never expands the eager recurrent state beyond the slot pool size.
+  auto [out, next] = eager_attention_gdn_decode(compact(q), compact(k),
+    compact(v), compact(beta), compact(g),
+    forch::op::index_select(0)(state, slots), compact(valid));
+  if (rows > width) {
+    std::vector<int64_t> padding(rows, 0);
+    for (int64_t i = 0; i < width; ++i)
+      padding[i] = i;
+    out = forch::op::index_select(0)(
+      out, forch::op::load_from_vector(std::move(padding), {rows}));
+  }
+  return {out,
+    forch::op::index_select(0)(forch::op::cat(0)(state, next), state_rows)};
 }
 
 } // namespace finer::models

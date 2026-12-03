@@ -76,8 +76,9 @@ static std::vector<float> softmax_reference(
   return out;
 }
 
-int run_softmax_case(Backend &backend, const Shape &shape,
-  std::vector<float> &data, int64_t dim, const char *case_name) {
+int run_softmax_case(const forch::Device &device, Backend &backend,
+  const Shape &shape, std::vector<float> &data, int64_t dim,
+  const char *case_name) {
   auto        input_name = std::string(case_name) + "_input";
   auto        input = op::create_input(shape, DType::FP32).set_name(input_name);
   auto        out   = op::softmax(dim)(input);
@@ -94,7 +95,14 @@ int run_softmax_case(Backend &backend, const Shape &shape,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -109,7 +117,7 @@ int run_softmax_case(Backend &backend, const Shape &shape,
     return 3;
   }
 
-  auto out_tensor = outputs.get(out_name);
+  auto out_tensor = outputs.get(out_name) | forch::to_host(backend);
   if (out_tensor.shape() != shape) {
     std::cerr << case_name << ": runtime shape mismatch" << std::endl;
     return 4;
@@ -133,11 +141,12 @@ int run_softmax_case(Backend &backend, const Shape &shape,
   return 0;
 }
 
-int test_softmax_multi_dim(Backend &backend) {
+int test_softmax_multi_dim(const forch::Device &device, Backend &backend) {
   {
     Shape              shape = {5};
     std::vector<float> data  = {1.0F, 2.0F, -1.0F, 3.5F, 0.5F};
-    int r = run_softmax_case(backend, shape, data, 0, "softmax_1d_dim0");
+    int                r =
+      run_softmax_case(device, backend, shape, data, 0, "softmax_1d_dim0");
     if (r != 0) {
       return r;
     }
@@ -155,7 +164,8 @@ int test_softmax_multi_dim(Backend &backend) {
       2.0F,
       6.0F,
     };
-    int r = run_softmax_case(backend, shape, data, 1, "softmax_2d_dim1");
+    int r =
+      run_softmax_case(device, backend, shape, data, 1, "softmax_2d_dim1");
     if (r != 0) {
       return r;
     }
@@ -177,7 +187,8 @@ int test_softmax_multi_dim(Backend &backend) {
       -1.0F,
       3.0F,
     };
-    int r = run_softmax_case(backend, shape, data, 1, "softmax_3d_dim1");
+    int r =
+      run_softmax_case(device, backend, shape, data, 1, "softmax_3d_dim1");
     if (r != 0) {
       return r;
     }
@@ -199,7 +210,8 @@ int test_softmax_multi_dim(Backend &backend) {
       -2.0F,
       -4.0F,
     };
-    int r = run_softmax_case(backend, shape, data, 2, "softmax_3d_dim2");
+    int r =
+      run_softmax_case(device, backend, shape, data, 2, "softmax_3d_dim2");
     if (r != 0) {
       return r;
     }
@@ -210,8 +222,8 @@ int test_softmax_multi_dim(Backend &backend) {
     Shape              shape = {4};
     std::vector<float> data  = {1.0F, -std::numeric_limits<float>::infinity(),
        0.0F, -std::numeric_limits<float>::infinity()};
-    int                r =
-      run_softmax_case(backend, shape, data, 0, "softmax_1d_with_neg_inf");
+    int                r     = run_softmax_case(
+      device, backend, shape, data, 0, "softmax_1d_with_neg_inf");
     if (r != 0) {
       return r;
     }
@@ -227,8 +239,8 @@ int test_softmax_multi_dim(Backend &backend) {
       2.0F,
       -std::numeric_limits<float>::infinity(),
     };
-    int r =
-      run_softmax_case(backend, shape, data, 1, "softmax_2d_with_neg_inf_dim1");
+    int r = run_softmax_case(
+      device, backend, shape, data, 1, "softmax_2d_with_neg_inf_dim1");
     if (r != 0) {
       return r;
     }
@@ -238,10 +250,11 @@ int test_softmax_multi_dim(Backend &backend) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
-  int r = test_softmax_multi_dim(backend);
+  int r = test_softmax_multi_dim(device, backend);
   if (r != 0) {
     return r;
   }

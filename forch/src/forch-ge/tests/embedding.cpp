@@ -53,7 +53,7 @@ struct EmbeddingLoader : public nn::Loader {
   }
 };
 
-int test_embedding(Backend &backend) {
+int test_embedding(const forch::Device &device, Backend &backend) {
   const Shape token_shape = {4};
   const Shape out_shape   = {4, 3};
 
@@ -91,7 +91,14 @@ int test_embedding(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "embedding: compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -106,7 +113,8 @@ int test_embedding(Backend &backend) {
     std::cerr << "embedding: runtime outputs is empty" << std::endl;
     return 3;
   }
-  auto out_tensor = outputs.get(std::string("embedding_output"));
+  auto out_tensor =
+    outputs.get(std::string("embedding_output")) | forch::to_host(backend);
   if (out_tensor.shape() != out_shape) {
     std::cerr << "embedding: runtime output shape mismatch" << std::endl;
     return 4;
@@ -133,10 +141,11 @@ int test_embedding(Backend &backend) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
-  const int r = test_embedding(backend);
+  const int r = test_embedding(device, backend);
   if (r != 0) {
     return r;
   }

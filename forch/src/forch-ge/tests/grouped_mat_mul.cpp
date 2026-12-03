@@ -56,8 +56,9 @@ static std::vector<float> reference(const std::vector<float> &x,
   return y;
 }
 
-static int run_case(Backend &backend, const char *case_name, bool stacked,
-  bool transpose_weight, const Shape &w_shape) {
+static int run_case(const forch::Device &device, Backend &backend,
+  const char *case_name, bool stacked, bool transpose_weight,
+  const Shape &w_shape) {
   constexpr int64_t M = 8, K = 4, E = 4, N = 3;
 
   // x [8, 4], group_list [4] INT64 cumsum with an EMPTY group (model: 64
@@ -94,7 +95,14 @@ static int run_case(Backend &backend, const char *case_name, bool stacked,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
     std::cout << case_name << " compiled" << std::endl;
   } catch (const std::exception &err) {
     std::cerr << case_name << " compile/load failed: " << err.what()
@@ -152,8 +160,8 @@ static int run_case(Backend &backend, const char *case_name, bool stacked,
     op::load_from_vector(std::move(gl), {E}).set_name("group_list"));
   auto outputs = graph.run(run_inputs);
 
-  const float *py =
-    reinterpret_cast<const float *>(outputs.get("y").get_data());
+  auto         host_y = outputs.get("y") | forch::to_host(backend);
+  const float *py     = reinterpret_cast<const float *>(host_y.get_data());
   std::cout << case_name << " y:" << std::endl;
   for (int64_t i = 0; i < M; ++i) {
     std::cout << "  [";
@@ -176,26 +184,30 @@ static int run_case(Backend &backend, const char *case_name, bool stacked,
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   // stacked × HF layout [E, N, K] (transpose_weight=true)
-  int rc = run_case(backend, "grouped_mat_mul_stacked_t", true, true, {3, 4});
+  int rc =
+    run_case(device, backend, "grouped_mat_mul_stacked_t", true, true, {3, 4});
   if (rc != 0) {
     return rc;
   }
   // stacked × kernel-native layout [E, K, N]
-  rc = run_case(backend, "grouped_mat_mul_stacked_nt", true, false, {4, 3});
+  rc = run_case(
+    device, backend, "grouped_mat_mul_stacked_nt", true, false, {4, 3});
   if (rc != 0) {
     return rc;
   }
   // list × per-expert [N, K] (transpose_weight=true)
-  rc = run_case(backend, "grouped_mat_mul_list_t", false, true, {3, 4});
+  rc = run_case(device, backend, "grouped_mat_mul_list_t", false, true, {3, 4});
   if (rc != 0) {
     return rc;
   }
   // list × per-expert [K, N]
-  rc = run_case(backend, "grouped_mat_mul_list_nt", false, false, {4, 3});
+  rc =
+    run_case(device, backend, "grouped_mat_mul_list_nt", false, false, {4, 3});
   if (rc != 0) {
     return rc;
   }

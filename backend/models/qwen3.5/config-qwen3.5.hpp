@@ -46,6 +46,9 @@ struct Qwen35Config : public ModelConfig {
   bool              tie_word_embeddings;   // 多模态壳在外层
   std::vector<bool> layer_is_full_attention;
 
+  bool                 multimodal = false;
+  std::vector<int64_t> mrope_section;
+
   bool    is_moe      = false;
   int64_t num_experts = 0, num_experts_per_tok = 0;
   int64_t moe_intermediate_size = 0, shared_expert_intermediate_size = 0;
@@ -130,6 +133,13 @@ private:
     }
     rope_theta            = rope["rope_theta"].get<float>();
     partial_rotary_factor = rope.value("partial_rotary_factor", 1.0F);
+
+    multimodal = !is_moe && raw.contains("vision_config");
+    if (multimodal && !rope.value("mrope_interleaved", true))
+      throw std::invalid_argument(
+        "qwen3.5: only interleaved MRoPE is supported");
+    mrope_section =
+      rope.value("mrope_section", std::vector<int64_t>{11, 11, 10});
 
     // ── 部署侧选项（bin 的 model_options dict，schema 由本类定义）───────
     // 未知值直接抛错而不是降级默认：typo 成 bf6 之类若静默用 fp32，

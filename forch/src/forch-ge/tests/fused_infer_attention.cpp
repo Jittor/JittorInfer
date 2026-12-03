@@ -62,8 +62,8 @@ static bool almost_equal_bf16(
   return true;
 }
 
-int run_attention_case(Backend &backend, const char *case_name,
-  const Shape &query_shape, const Shape &kv_shape,
+int run_attention_case(const forch::Device &device, Backend &backend,
+  const char *case_name, const Shape &query_shape, const Shape &kv_shape,
   const std::vector<float> &query_data_f32,
   const std::vector<float> &key_data_f32,
   const std::vector<float> &value_data_f32, int64_t num_heads) {
@@ -103,7 +103,14 @@ int run_attention_case(Backend &backend, const char *case_name,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -130,8 +137,8 @@ int run_attention_case(Backend &backend, const char *case_name,
     return 3;
   }
 
-  auto fused_tensor = outputs.get(fused_name);
-  auto ref_tensor   = outputs.get(ref_name);
+  auto fused_tensor = outputs.get(fused_name) | forch::to_host(backend);
+  auto ref_tensor   = outputs.get(ref_name) | forch::to_host(backend);
   if (fused_tensor.shape() != output_shape
     || ref_tensor.shape() != output_shape) {
     std::cerr << case_name << ": runtime shape mismatch" << std::endl;
@@ -160,7 +167,8 @@ int run_attention_case(Backend &backend, const char *case_name,
   return 0;
 }
 
-int test_fused_infer_attention_matches_existing_ops(Backend &backend) {
+int test_fused_infer_attention_matches_existing_ops(
+  const forch::Device &device, Backend &backend) {
   {
     Shape query_shape = {1, 1, 2, 16};
     Shape kv_shape    = {1, 1, 2, 16};
@@ -268,7 +276,7 @@ int test_fused_infer_attention_matches_existing_ops(Backend &backend) {
       0.95F,
     };
 
-    int r = run_attention_case(backend, "fia_bnsd_prompt", query_shape,
+    int r = run_attention_case(device, backend, "fia_bnsd_prompt", query_shape,
       kv_shape, query_data, key_data, value_data, /*num_heads=*/1);
     if (r != 0) {
       return r;
@@ -414,8 +422,8 @@ int test_fused_infer_attention_matches_existing_ops(Backend &backend) {
       -0.75F,
     };
 
-    int r = run_attention_case(backend, "fia_bnsd_bsnd_kv_longer", query_shape,
-      kv_shape, query_data, key_data, value_data, /*num_heads=*/1);
+    int r = run_attention_case(device, backend, "fia_bnsd_bsnd_kv_longer",
+      query_shape, kv_shape, query_data, key_data, value_data, /*num_heads=*/1);
     if (r != 0) {
       return r;
     }
@@ -454,8 +462,9 @@ static Tensor make_bf16_runtime_input(
     .set_name(name);
 }
 
-static auto build_fused_benchmark_graph(Backend &backend,
-  const Shape &query_shape, const Shape &kv_shape, int64_t num_heads) {
+static auto build_fused_benchmark_graph(const forch::Device &device,
+  Backend &backend, const Shape &query_shape, const Shape &kv_shape,
+  int64_t num_heads) {
   auto query =
     op::create_input(query_shape, DType::BF16).set_name("bench_query");
   auto key   = op::create_input(kv_shape, DType::BF16).set_name("bench_key");
@@ -472,11 +481,18 @@ static auto build_fused_benchmark_graph(Backend &backend,
   graph_ir.set_name("fia_bf16_bnsd_bsnd_benchmark_fused");
   auto graph = backend.build(graph_ir);
   graph.compile();
-  graph.load();
+  {
+    const auto memory       = graph.memory_requirements();
+    auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.input_bytes));
+    auto buffer_output = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.output_bytes));
+    graph.load(buffer_input, buffer_output);
+  }
   return graph;
 }
 
-static auto build_unfused_benchmark_graph(
+static auto build_unfused_benchmark_graph(const forch::Device &device,
   Backend &backend, const Shape &query_shape, const Shape &kv_shape) {
   auto query =
     op::create_input(query_shape, DType::BF16).set_name("bench_query");
@@ -494,7 +510,14 @@ static auto build_unfused_benchmark_graph(
   graph_ir.set_name("fia_bf16_bnsd_bsnd_benchmark_unfused");
   auto graph = backend.build(graph_ir);
   graph.compile();
-  graph.load();
+  {
+    const auto memory       = graph.memory_requirements();
+    auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.input_bytes));
+    auto buffer_output = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.output_bytes));
+    graph.load(buffer_input, buffer_output);
+  }
   return graph;
 }
 
@@ -520,7 +543,8 @@ static double benchmark_graph_ms(
   return elapsed.count() / static_cast<double>(iterations);
 }
 
-int benchmark_fused_infer_attention_bf16_bnsd_bsnd(Backend &backend) {
+int benchmark_fused_infer_attention_bf16_bnsd_bsnd(
+  const forch::Device &device, Backend &backend) {
   constexpr int     warmup     = 10;
   constexpr int     iterations = 100;
   constexpr int64_t batch      = 16;
@@ -545,10 +569,10 @@ int benchmark_fused_infer_attention_bf16_bnsd_bsnd(Backend &backend) {
       make_bf16_runtime_input(value_data, kv_shape, "bench_value");
     TensorList inputs = {query_tensor, key_tensor, value_tensor};
 
-    auto fused_graph =
-      build_fused_benchmark_graph(backend, query_shape, kv_shape, num_heads);
+    auto fused_graph = build_fused_benchmark_graph(
+      device, backend, query_shape, kv_shape, num_heads);
     auto unfused_graph =
-      build_unfused_benchmark_graph(backend, query_shape, kv_shape);
+      build_unfused_benchmark_graph(device, backend, query_shape, kv_shape);
 
     const double fused_ms =
       benchmark_graph_ms(fused_graph, inputs, warmup, iterations);
@@ -707,7 +731,8 @@ int test_decode_mla_option() {
 
 // B64 exceeds 910B's Cube count. Uniform scan lengths plus slot masks must
 // still return each slot's own values, without reading poisoned padding.
-int test_decode_mla_large_batch(GEBackend &backend) {
+int test_decode_mla_large_batch(
+  const forch::Device &device, GEBackend &backend) {
   constexpr int64_t b = 64, c = 128, h = 16, d = 512, r = 64;
   auto q       = op::create_input({b, 1, h, d}, DType::BF16).set_name("mla_q");
   auto k       = op::create_input({b, c, 1, d}, DType::BF16).set_name("mla_k");
@@ -727,10 +752,16 @@ int test_decode_mla_large_batch(GEBackend &backend) {
   extra.atten_mask            = mask;
   auto out                    = op::fused_infer_attention(opt)(q, k, k, extra);
   out.set_name("mla_out");
-  auto graph =
-    backend.build(Graph({out}), {.enable_host_input_indexes = false});
+  auto graph = backend.build(Graph({out}));
   graph.compile();
-  graph.load();
+  {
+    const auto memory       = graph.memory_requirements();
+    auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.input_bytes));
+    auto buffer_output = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.output_bytes));
+    graph.load(buffer_input, buffer_output);
+  }
   std::vector<uint16_t> qv(b * h * d, 0), qrv(b * h * r, 0), krv(b * c * r, 0);
   std::vector<uint16_t> kv(b * c * d, fp32_to_bf16(100.0F));
   std::vector<int8_t>   mv(b * c, 1);
@@ -742,24 +773,23 @@ int test_decode_mla_large_batch(GEBackend &backend) {
         kv[(slot * c + j) * d + x] = fp32_to_bf16(float(slot + 1) / 64);
     }
   }
-  auto result =
-    graph
-      .run({op::load_from_buffer(
-              reinterpret_cast<Buffer>(qv.data()), q.shape(), DType::BF16)
-              .set_name("mla_q"),
-        op::load_from_buffer(
-          reinterpret_cast<Buffer>(kv.data()), k.shape(), DType::BF16)
-          .set_name("mla_k"),
-        op::load_from_buffer(
-          reinterpret_cast<Buffer>(qrv.data()), qr.shape(), DType::BF16)
-          .set_name("mla_qr"),
-        op::load_from_buffer(
-          reinterpret_cast<Buffer>(krv.data()), kr.shape(), DType::BF16)
-          .set_name("mla_kr"),
-        op::load_from_vector(std::vector<int64_t>(b, 65), {b})
-          .set_name("mla_lengths"),
-        op::load_from_vector(std::move(mv), {b, 1, c}).set_name("mla_mask")})
-      .get("mla_out");
+  auto outputs =
+    graph.run({op::load_from_buffer(
+                 reinterpret_cast<Buffer>(qv.data()), q.shape(), DType::BF16)
+                 .set_name("mla_q"),
+      op::load_from_buffer(
+        reinterpret_cast<Buffer>(kv.data()), k.shape(), DType::BF16)
+        .set_name("mla_k"),
+      op::load_from_buffer(
+        reinterpret_cast<Buffer>(qrv.data()), qr.shape(), DType::BF16)
+        .set_name("mla_qr"),
+      op::load_from_buffer(
+        reinterpret_cast<Buffer>(krv.data()), kr.shape(), DType::BF16)
+        .set_name("mla_kr"),
+      op::load_from_vector(std::vector<int64_t>(b, 65), {b})
+        .set_name("mla_lengths"),
+      op::load_from_vector(std::move(mv), {b, 1, c}).set_name("mla_mask")});
+  auto result = outputs.get("mla_out") | to_host(backend);
   if (result.shape() != q.shape() || result.dtype() != DType::BF16)
     return 1;
   const auto *values = static_cast<const uint16_t *>(result.get_data());
@@ -778,12 +808,13 @@ int test_decode_mla_large_batch(GEBackend &backend) {
 int main() {
   if (test_decode_mla_option() != 0)
     return 1;
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
-  if (test_decode_mla_large_batch(backend_impl) != 0)
+  if (test_decode_mla_large_batch(device, backend_impl) != 0)
     return 1;
 
-  int ret = test_fused_infer_attention_matches_existing_ops(backend);
+  int ret = test_fused_infer_attention_matches_existing_ops(device, backend);
   if (ret != 0) {
     return ret;
   }
@@ -807,7 +838,7 @@ int main() {
   if (ret != 0) {
     return ret;
   }
-  // ret = benchmark_fused_infer_attention_bf16_bnsd_bsnd(backend);
+  // ret = benchmark_fused_infer_attention_bf16_bnsd_bsnd(device, backend);
   // if (ret != 0) {
   //   return ret;
   // }

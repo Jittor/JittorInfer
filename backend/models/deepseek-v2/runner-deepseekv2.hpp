@@ -37,8 +37,7 @@ public:
     const auto &layers = *model.model->layers;
     const auto  heads  = layers[0]->self_attn->num_heads;
 
-    const bool fused    = cfg.optimization.fuse_attention;
-    host_input_indexes_ = false;
+    const bool fused = cfg.optimization.fuse_attention;
     create_slot_map(fused,
       fused ? cache::AttentionVariant::MLA : cache::AttentionVariant::Full);
     for (size_t i = 0; i < layers.size(); ++i) {
@@ -62,10 +61,8 @@ public:
     spdlog::info("DeepseekV2Runner: {} layers of {}", layers.size(),
       fused ? "MLACache (absorbed latent + k_pe)"
             : "FullAttentionCache (eager per-head)");
-    build_prefill_decode(
-      "deepseek_v2",
-      [&](const ForwardInputs &in) { return model.forward(in, views_); },
-      /*decode_limit_when_eager=*/1);
+    build_prefill_decode("deepseek_v2",
+      [&](const ForwardInputs &in) { return model.forward(in, views_); });
   }
 
 private:

@@ -22,7 +22,7 @@ static bool almost_equal(
 }
 
 // 测试1: 1D张量的基本散点更新
-int test_scatter_update_1d(Backend &backend) {
+int test_scatter_update_1d(const forch::Device &device, Backend &backend) {
   // 初始变量: [0, 0, 0, 0, 0]
   Shape              var_shape = {5};
   std::vector<float> var_data  = {0, 0, 0, 0, 0};
@@ -51,7 +51,14 @@ int test_scatter_update_1d(Backend &backend) {
     backend.build(forch::Graph({out}).set_name("test_scatter_update_1d"));
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "scatter_update_1d: compile/load failed: " << e.what()
               << std::endl;
@@ -71,8 +78,10 @@ int test_scatter_update_1d(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  const float *out_ptr = reinterpret_cast<const float *>(
-    outputs.get(std::string("scatter_update_output_1d")).get_data());
+  auto host_output = outputs.get(std::string("scatter_update_output_1d"))
+    | forch::to_host(backend);
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   if (outputs.get(std::string("scatter_update_output_1d")).shape()
     != out_shape) {
@@ -98,7 +107,7 @@ int test_scatter_update_1d(Backend &backend) {
 }
 
 // 测试2: 2D张量在第一个维度上的散点更新
-int test_scatter_update_2d_dim0(Backend &backend) {
+int test_scatter_update_2d_dim0(const forch::Device &device, Backend &backend) {
   // 初始变量: 3x4 的矩阵，初始化为0
   Shape              var_shape = {3, 4};
   std::vector<float> var_data(12, 0.0f); // 全0矩阵
@@ -133,7 +142,14 @@ int test_scatter_update_2d_dim0(Backend &backend) {
     backend.build(forch::Graph({out}).set_name("test_scatter_update_2d_dim0"));
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "scatter_update_2d_dim0: compile/load failed: " << e.what()
               << std::endl;
@@ -153,8 +169,10 @@ int test_scatter_update_2d_dim0(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  const float *out_ptr = reinterpret_cast<const float *>(
-    outputs.get(std::string("scatter_update_output_2d_dim0")).get_data());
+  auto host_output = outputs.get(std::string("scatter_update_output_2d_dim0"))
+    | forch::to_host(backend);
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   if (outputs.get(std::string("scatter_update_output_2d_dim0")).shape()
     != out_shape) {
@@ -178,7 +196,8 @@ int test_scatter_update_2d_dim0(Backend &backend) {
 }
 
 // 测试3: 重复索引的情况（后面的更新会覆盖前面的）
-int test_scatter_update_duplicate_indices(Backend &backend) {
+int test_scatter_update_duplicate_indices(
+  const forch::Device &device, Backend &backend) {
   // 测试当索引重复时的行为（后面的更新应该覆盖前面的）
   Shape              var_shape = {5};
   std::vector<float> var_data  = {0, 0, 0, 0, 0};
@@ -207,7 +226,14 @@ int test_scatter_update_duplicate_indices(Backend &backend) {
     forch::Graph({out}).set_name("test_scatter_update_duplicate_indices"));
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "scatter_update_duplicate_indices: compile/load failed: "
               << e.what() << std::endl;
@@ -227,8 +253,10 @@ int test_scatter_update_duplicate_indices(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  const float *out_ptr = reinterpret_cast<const float *>(
-    outputs.get(std::string("scatter_update_output_duplicate")).get_data());
+  auto host_output = outputs.get(std::string("scatter_update_output_duplicate"))
+    | forch::to_host(backend);
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   if (outputs.get(std::string("scatter_update_output_duplicate")).shape()
     != out_shape) {
@@ -253,7 +281,8 @@ int test_scatter_update_duplicate_indices(Backend &backend) {
 }
 
 // 测试4: 边界测试 - 更新最后一个元素
-int test_scatter_update_boundary(Backend &backend) {
+int test_scatter_update_boundary(
+  const forch::Device &device, Backend &backend) {
   Shape              var_shape = {10};
   std::vector<float> var_data(10, 0.0f);
 
@@ -281,7 +310,14 @@ int test_scatter_update_boundary(Backend &backend) {
     backend.build(forch::Graph({out}).set_name("test_scatter_update_boundary"));
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "scatter_update_boundary: compile/load failed: " << e.what()
               << std::endl;
@@ -301,8 +337,10 @@ int test_scatter_update_boundary(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  const float *out_ptr = reinterpret_cast<const float *>(
-    outputs.get(std::string("scatter_update_output_boundary")).get_data());
+  auto host_output = outputs.get(std::string("scatter_update_output_boundary"))
+    | forch::to_host(backend);
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   if (outputs.get(std::string("scatter_update_output_boundary")).shape()
     != out_shape) {
@@ -320,24 +358,25 @@ int test_scatter_update_boundary(Backend &backend) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   int r = 0;
 
-  r = test_scatter_update_1d(backend);
+  r = test_scatter_update_1d(device, backend);
   if (r != 0)
     return r;
 
-  r = test_scatter_update_2d_dim0(backend);
+  r = test_scatter_update_2d_dim0(device, backend);
   if (r != 0)
     return r;
 
-  r = test_scatter_update_duplicate_indices(backend);
+  r = test_scatter_update_duplicate_indices(device, backend);
   if (r != 0)
     return r;
 
-  r = test_scatter_update_boundary(backend);
+  r = test_scatter_update_boundary(device, backend);
   if (r != 0)
     return r;
 

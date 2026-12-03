@@ -66,8 +66,8 @@ static std::vector<float> rotary_reference(const std::vector<float> &x,
   return out;
 }
 
-static int run_case(GEBackend &backend, op::RotaryPositionEmbedding::Mode mode,
-  const char *name) {
+static int run_case(const forch::Device &device, GEBackend &backend,
+  op::RotaryPositionEmbedding::Mode mode, const char *name) {
   const Shape shape = {1, 2, 8};
 
   std::vector<float> x = {
@@ -116,7 +116,14 @@ static int run_case(GEBackend &backend, op::RotaryPositionEmbedding::Mode mode,
     });
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << name << ": compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -134,7 +141,7 @@ static int run_case(GEBackend &backend, op::RotaryPositionEmbedding::Mode mode,
     return 3;
   }
 
-  const auto out_tensor = outputs.get(out_name);
+  const auto out_tensor = outputs.get(out_name) | forch::to_host(backend);
   if (out_tensor.shape() != shape) {
     std::cerr << name << ": runtime shape mismatch" << std::endl;
     return 4;
@@ -149,15 +156,16 @@ static int run_case(GEBackend &backend, op::RotaryPositionEmbedding::Mode mode,
 }
 
 int main() {
-  GEBackend backend(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend(device);
 
   int ret = run_case(
-    backend, op::RotaryPositionEmbedding::Mode::Half, "rope_half_mode");
+    device, backend, op::RotaryPositionEmbedding::Mode::Half, "rope_half_mode");
   if (ret != 0) {
     return ret;
   }
 
-  ret = run_case(backend, op::RotaryPositionEmbedding::Mode::Interleave,
+  ret = run_case(device, backend, op::RotaryPositionEmbedding::Mode::Interleave,
     "rope_interleave_mode");
   if (ret != 0) {
     return ret;

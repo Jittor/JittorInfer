@@ -17,6 +17,7 @@
 #include "../engine/model-runner.hpp"
 #include "deepseek-v2/runner-deepseekv2.hpp"
 #include "llama/runner-llama.hpp"
+#include "qwen3-vl/runner-qwen3vl.hpp"
 #include "qwen3.5/runner-qwen35.hpp"
 #include "qwen3/runner-qwen3.hpp"
 
@@ -48,6 +49,7 @@ struct RunnerEntry {
 /// 静态表，不用自注册：header-only + 一文件一可执行，自注册会把所有模型
 /// 编进每个二进制。
 inline constexpr auto kRunners = std::to_array<RunnerEntry>({
+  {"qwen3_vl", &detail::build_runner<qwen3vl::Qwen3VLRunner>},
   {"qwen3", &detail::build_runner<qwen3::Qwen3Runner>},
   {"qwen3_moe", &detail::build_runner<qwen3::Qwen3Runner>},
   {"deepseek_v2", &detail::build_runner<deepseek_v2::DeepseekV2Runner>},
@@ -64,6 +66,10 @@ inline std::unique_ptr<engine::ModelRunner> load_runner(
   const auto config_json =
     nlohmann::json::parse(std::ifstream(model_dir / "config.json"));
   const auto type = resolve_model_type(config_json);
+  // DFlash2 drafts are implemented only inside the Qwen3.5 hybrid runner.
+  if (cfg.draft.enabled() && !type.starts_with("qwen3_5"))
+    throw std::runtime_error(
+      "engine.draft (dflash2) requires a qwen3_5 target, got " + type);
   for (const auto &entry : kRunners)
     if (type == entry.model_type)
       return entry.build(cfg, model_dir, model_options);

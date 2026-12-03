@@ -59,9 +59,9 @@ void print_2x2(const char *title, const std::vector<float> &m) {
             << "]\n";
 }
 
-int run_mode(GEBackend &backend, PrecisionMode mode,
-  const std::vector<float> &a_data, const std::vector<float> &b_data,
-  std::vector<float> *out) {
+int run_mode(const forch::Device &device, GEBackend &backend,
+  PrecisionMode mode, const std::vector<float> &a_data,
+  const std::vector<float> &b_data, std::vector<float> *out) {
   const Shape a_shape = {2, 2};
   const Shape b_shape = {2, 2};
 
@@ -80,7 +80,14 @@ int run_mode(GEBackend &backend, PrecisionMode mode,
   auto graph = backend.build(graph_ir, {.precision_mode = mode});
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "[" << mode_name << "] compile/load failed: " << e.what()
               << std::endl;
@@ -98,7 +105,7 @@ int run_mode(GEBackend &backend, PrecisionMode mode,
     return 2;
   }
 
-  const auto out_tensor = outputs.get(y_name);
+  const auto out_tensor = outputs.get(y_name) | forch::to_host(backend);
   if (out_tensor.shape() != Shape({2, 2})) {
     std::cerr << "[" << mode_name << "] output shape mismatch" << std::endl;
     return 3;
@@ -149,18 +156,21 @@ int main() {
   std::vector<float> out_fp16;
   std::vector<float> out_bf16;
 
-  GEBackend backend(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend(device);
 
-  int rc =
-    run_mode(backend, PrecisionMode::Origin, a_data, b_data, &out_origin);
+  int rc = run_mode(
+    device, backend, PrecisionMode::Origin, a_data, b_data, &out_origin);
   if (rc != 0) {
     return 10 + rc;
   }
-  rc = run_mode(backend, PrecisionMode::AutoToFP16, a_data, b_data, &out_fp16);
+  rc = run_mode(
+    device, backend, PrecisionMode::AutoToFP16, a_data, b_data, &out_fp16);
   if (rc != 0) {
     return 20 + rc;
   }
-  rc = run_mode(backend, PrecisionMode::AutoToBF16, a_data, b_data, &out_bf16);
+  rc = run_mode(
+    device, backend, PrecisionMode::AutoToBF16, a_data, b_data, &out_bf16);
   if (rc != 0) {
     return 30 + rc;
   }

@@ -43,8 +43,8 @@ struct MmFeatureSpec {
   /// 0 = image，1 = video，2 = 其他模态（不支持；准入会拒）
   int32_t modality = 0;
 
-  /// 项内容的哈希：embedding 缓存的键，也进 KV 前缀的块哈希（同文本不同图不能
-  /// 复用 KV）。由前端算，两侧都只当不透明字符串。
+  /// 前端提供的不透明标识。KV 前缀身份由实际像素负载与布局元数据计算，
+  /// 不以该标识或占位 token 作为图片内容证明。
   std::string identifier;
 
   /// 占位 token 在 prompt 中的区间：[mm_offset, mm_offset + mm_length)

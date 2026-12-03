@@ -38,12 +38,11 @@ an unspecified new API.
 
 ## Check the installed GE interface
 
-Choose the actual build tree (`build` standalone, `../build/forch` for the parent
-integration). Inspect its generated `output/include/es_all/es_<Op>_c.h` and, when
-needed, corresponding `src/forch-ge/es_all_build/generated_code/` implementation.
-Use `rg --files --hidden --no-ignore <build-tree> -g 'es_*_c.h'` to locate headers
-that normal repository searches may skip. If absent, configure/build using the
-environment and commands in `AGENTS.md`; do not hand-create generated headers.
+Check the Forch build's `FORCH_ES_ROOT` in `CMakeCache.txt`. Inspect
+`<FORCH_ES_ROOT>/include/es_all/es_<Op>_c.h` and, when needed, the corresponding
+implementation under `es_all_build/generated_code/` in the ES build tree
+(`build/es-build` by default). If absent, run `script/build-es.sh` using the environment
+described in `AGENTS.md`.
 
 Check the exact symbol, argument order, tensor versus attribute parameters,
 optional inputs, output structure, and status/handle conventions. The generated
@@ -164,3 +163,15 @@ Report the API/mapping change, actual build and test commands and results, and
 remaining unsupported cases or verification gaps. Without a toolkit, allocation,
 or successful runtime test, explicitly report what was not verified; successful
 compilation or metadata checks alone do not establish NPU correctness.
+
+## ChunkGatedDeltaRule on CANN910
+
+The installed 910B kernel has no generated ES entry in some toolkit builds.
+`src/forch-ge/shim/es_ChunkGatedDeltaRule*` restores the generated binding from
+Forch commit `592b0bc` (ops-transformer source `26fb4d213b7ef553aba2e90710dd46a874dc55f6`).
+It belongs to the existing old-ABI shim target; output shapes must be explicitly
+instantiated because the installed infershape validates rather than infers them.
+The public operation uses BF16 state and plain INT32 sequence lengths summing to
+T. A zero length may clear final state; callers must preserve inactive slots.
+Neutral tail padding uses beta=g=0. Validate GE execution on the installed
+version; an ACLNN-only test does not establish graph integration correctness.

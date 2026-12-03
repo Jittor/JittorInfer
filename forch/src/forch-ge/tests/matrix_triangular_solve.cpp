@@ -146,10 +146,10 @@ static bool close_enough(float actual, float expected) {
   return diff <= 1e-3F + 1e-3F * std::fabs(expected);
 }
 
-static int run_solve_case(Backend &backend, const char *case_name,
-  const Shape &matrix_shape, const std::vector<float> &matrix,
-  const Shape &rhs_shape, const std::vector<float> &rhs, bool lower,
-  bool adjoint) {
+static int run_solve_case(const forch::Device &device, Backend &backend,
+  const char *case_name, const Shape &matrix_shape,
+  const std::vector<float> &matrix, const Shape &rhs_shape,
+  const std::vector<float> &rhs, bool lower, bool adjoint) {
   const auto matrix_name = std::string(case_name) + "_matrix";
   const auto rhs_name    = std::string(case_name) + "_rhs";
   const auto out_name    = std::string(case_name) + "_out";
@@ -179,7 +179,14 @@ static int run_solve_case(Backend &backend, const char *case_name,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -197,7 +204,7 @@ static int run_solve_case(Backend &backend, const char *case_name,
   auto rhs_tensor =
     op::load_from_vector(std::move(rhs_copy), rhs_shape).set_name(rhs_name);
   auto outputs    = graph.run({matrix_tensor, rhs_tensor});
-  auto out_tensor = outputs.get(out_name);
+  auto out_tensor = outputs.get(out_name) | forch::to_host(backend);
   if (out_tensor.shape() != expected_shape
     || out_tensor.dtype() != DType::FP32) {
     std::cerr << case_name << ": runtime shape/dtype mismatch" << std::endl;
@@ -219,7 +226,8 @@ static int run_solve_case(Backend &backend, const char *case_name,
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   // M=64, K=128(需求指定的规模)
@@ -256,8 +264,8 @@ int main() {
   {
     auto [mshape, mat] = make_unit_tri(/*lower=*/true);
     auto rhs           = make_rhs({m, k});
-    if (int rc = run_solve_case(backend, "solve_lower_unit", mshape, mat,
-          {m, k}, rhs, /*lower=*/true, /*adjoint=*/false);
+    if (int rc = run_solve_case(device, backend, "solve_lower_unit", mshape,
+          mat, {m, k}, rhs, /*lower=*/true, /*adjoint=*/false);
         rc != 0) {
       return rc;
     }
@@ -265,8 +273,8 @@ int main() {
   {
     auto [mshape, mat] = make_unit_tri(/*lower=*/false);
     auto rhs           = make_rhs({m, k});
-    if (int rc = run_solve_case(backend, "solve_upper_unit", mshape, mat,
-          {m, k}, rhs, /*lower=*/false, /*adjoint=*/false);
+    if (int rc = run_solve_case(device, backend, "solve_upper_unit", mshape,
+          mat, {m, k}, rhs, /*lower=*/false, /*adjoint=*/false);
         rc != 0) {
       return rc;
     }
@@ -276,8 +284,8 @@ int main() {
   {
     auto [mshape, mat] = make_unit_tri(/*lower=*/true);
     auto rhs           = make_rhs({m, k});
-    if (int rc = run_solve_case(backend, "solve_lower_adjoint", mshape, mat,
-          {m, k}, rhs, /*lower=*/true, /*adjoint=*/true);
+    if (int rc = run_solve_case(device, backend, "solve_lower_adjoint", mshape,
+          mat, {m, k}, rhs, /*lower=*/true, /*adjoint=*/true);
         rc != 0) {
       return rc;
     }
@@ -297,8 +305,8 @@ int main() {
       }
     }
     auto rhs = make_rhs({m, k});
-    if (int rc = run_solve_case(backend, "solve_lower_scaled_diag", shape, mat,
-          {m, k}, rhs, /*lower=*/true, /*adjoint=*/false);
+    if (int rc = run_solve_case(device, backend, "solve_lower_scaled_diag",
+          shape, mat, {m, k}, rhs, /*lower=*/true, /*adjoint=*/false);
         rc != 0) {
       return rc;
     }
@@ -318,8 +326,8 @@ int main() {
     }
     Shape rhs_shape = {2, 1, 4, m, k};
     auto  rhs       = make_rhs(rhs_shape);
-    if (int rc = run_solve_case(backend, "solve_batch_broadcast", matrix_shape,
-          mat, rhs_shape, rhs, /*lower=*/true, /*adjoint=*/false);
+    if (int rc = run_solve_case(device, backend, "solve_batch_broadcast",
+          matrix_shape, mat, rhs_shape, rhs, /*lower=*/true, /*adjoint=*/false);
         rc != 0) {
       return rc;
     }

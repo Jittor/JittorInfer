@@ -9,6 +9,7 @@
 #include "../common/mlp.hpp"
 #include "../common/moe.hpp"
 #include "../common/norm.hpp"
+#include "../common/qkv-parallel-linear.hpp"
 #include "../common/rope.hpp"
 #include "config-qwen3.hpp"
 
@@ -92,7 +93,7 @@ struct Qwen3Attention : public forch::nn::Module {
   bool    is_causal = true;
   bool    fuse_rope = false;
 
-  forch::nn::QKVParallelLinear  qkv_proj;
+  QKVParallelLinear             qkv_proj;
   forch::nn::RowParallelLinear *o_proj;
   RMSNorm                      *q_norm;
   RMSNorm                      *k_norm;
@@ -272,7 +273,8 @@ struct Qwen3ForCausalLM : public forch::nn::Module {
 
   forch::op::TopKOutputs forward(const ForwardInputs &in,
     const std::vector<FullAttentionCache *>          &caches) const {
-    return lm_head->forward(model->forward(in, caches));
+    return lm_head->forward(
+      select_output_hidden(model->forward(in, caches), in.output_indices));
   }
 };
 

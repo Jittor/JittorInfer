@@ -17,4 +17,6 @@ target_link_libraries(forch-example-ge-explore PRIVATE forch forch-ge)
 add_executable(forch-example-module-mlp module-mlp.cpp)
 target_link_libraries(forch-example-module-mlp PRIVATE forch forch-ge)
 
+add_executable(forch-example-ge-vit-block ge-vit-block.cpp)
+target_link_libraries(forch-example-ge-vit-block PRIVATE forch forch-ge)
 endif()

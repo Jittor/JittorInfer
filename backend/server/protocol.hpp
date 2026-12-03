@@ -53,8 +53,8 @@ struct SamplingParams {
   int64_t eos_token_id = -1;
   // Request-level stop tokens (client-specified).
   std::unordered_set<int64_t> stop_token_ids;
-  // Template-level stop set (vLLM `_all_stop_token_ids`), typically the
-  // chat template's terminators including eos.
+  // Token set for minimum-length masking. It includes EOS even when
+  // ignore_eos disables EOS stopping, so it is not itself a stop condition.
   std::unordered_set<int64_t> all_stop_token_ids;
   float                       frequency_penalty  = 0.0f;
   float                       presence_penalty   = 0.0f;
@@ -62,7 +62,13 @@ struct SamplingParams {
 
   inline bool is_stop_token(int64_t token) const {
     return (eos_token_id >= 0 && token == eos_token_id)
-      || all_stop_token_ids.count(token) || stop_token_ids.count(token);
+      || stop_token_ids.count(token);
+  }
+  /// Tokens that cannot be sampled before min_tokens are generated.
+  inline bool withheld_by_min_tokens(
+    int64_t token, size_t generated_tokens) const {
+    return min_tokens > 0 && generated_tokens < static_cast<size_t>(min_tokens)
+      && (is_stop_token(token) || all_stop_token_ids.count(token));
   }
 
   static SamplingParams from_msgpack(const nlohmann::json &j);
@@ -93,12 +99,18 @@ struct Request {
   static Request from_msgpack(const nlohmann::json &j);
 };
 
+struct PrefillStats {
+  uint64_t prompt_tokens;
+  uint64_t local_cached_tokens;
+};
+
 struct Output {
   std::string                 request_id;
   std::vector<int64_t>        new_token_ids;
   std::optional<FinishReason> finish_reason;
   std::optional<int64_t>      stop_reason_token;
   uint32_t                    num_nans_in_logits = 0;
+  std::optional<PrefillStats> prefill_stats;
 };
 
 // Counters accumulated since the previous stats message (vLLM semantics:
@@ -151,14 +163,15 @@ inline nlohmann::json decode_msgpack(const void *data, size_t size) {
 
 inline SamplingParams SamplingParams::from_msgpack(const nlohmann::json &j) {
   SamplingParams p;
-  p.temperature  = j.value("temperature", p.temperature);
-  p.top_p        = j.value("top_p", p.top_p);
-  p.top_k        = j.value("top_k", p.top_k);
-  p.seed         = j.value("seed", p.seed);
-  p.max_tokens   = j.value("max_tokens", p.max_tokens);
-  p.min_tokens   = j.value("min_tokens", p.min_tokens);
-  p.eos_token_id = j.value("_eos_token_id", p.eos_token_id);
-  // TODO(sampling): frequency/presence/repetition_penalty 与 min_tokens 只解析
+  p.temperature = j.value("temperature", p.temperature);
+  p.top_p       = j.value("top_p", p.top_p);
+  p.top_k       = j.value("top_k", p.top_k);
+  p.seed        = j.value("seed", p.seed);
+  p.max_tokens  = j.value("max_tokens", p.max_tokens);
+  p.min_tokens  = j.value("min_tokens", p.min_tokens);
+  if (auto eos = j.find("_eos_token_id"); eos != j.end() && !eos->is_null())
+    p.eos_token_id = eos->get<int64_t>();
+  // TODO(sampling): frequency/presence/repetition_penalty 只解析
   // 未实现——scheduler 侧对非默认值会告警。
   p.frequency_penalty  = j.value("frequency_penalty", p.frequency_penalty);
   p.presence_penalty   = j.value("presence_penalty", p.presence_penalty);
@@ -345,13 +358,21 @@ inline std::vector<uint8_t> encode_outputs(const OutputBatch &batch) {
   //   finish_reason, stop_reason, events, kv, ec, trace, prefill, experts,
   //   nans]
   auto make_output = [](const Output &o) {
+    json prefill = nullptr;
+    if (const auto &stats = o.prefill_stats) {
+      prefill = {{"num_prompt_tokens", stats->prompt_tokens},
+        {"num_computed_tokens",
+          stats->prompt_tokens - stats->local_cached_tokens},
+        {"num_cached_tokens", stats->local_cached_tokens},
+        {"num_local_cached_tokens", stats->local_cached_tokens}};
+    }
     return json::array(
       {o.request_id, o.new_token_ids, nullptr, nullptr, nullptr,
         o.finish_reason ? json(static_cast<uint8_t>(*o.finish_reason))
                         : json(nullptr),
         o.stop_reason_token ? json(static_cast<uint32_t>(*o.stop_reason_token))
                             : json(nullptr),
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, std::move(prefill), nullptr,
         o.num_nans_in_logits});
   };
 
@@ -414,8 +435,8 @@ inline std::vector<uint8_t> encode_utility_response(
 }
 
 inline auto decode_request_message(const uint8_t *f0_data, size_t f0_size,
-  const uint8_t *f1_data,
-  size_t         f1_size) -> std::pair<RequestType, nlohmann::json> {
+  const uint8_t *f1_data, size_t f1_size)
+  -> std::pair<RequestType, nlohmann::json> {
   if (f0_size != 1)
     throw std::runtime_error("expected single-byte request type frame");
   return {

@@ -1,7 +1,9 @@
-// Host-only checks for prefix reuse, page accounting and cache reset on the
-// runner-wide PagedSlotMap.
+// Host-only checks of prefix identity and page accounting on the runner-wide
+// PagedSlotMap: block hashing, publication, sharing and reset for plain text,
+// plus multimodal content identity layered on the same hashes.
 #include "../cache/slot-map.hpp"
 #include "../engine/config.hpp"
+#include "../models/common/qwen-vision/request.hpp"
 #include <iostream>
 #include <stdexcept>
 
@@ -20,6 +22,192 @@ static cache::SlotMapConfig config(int64_t pages, bool prefix = true) {
   cfg.prefix_caching = prefix;
   return cfg;
 }
+
+// ── Multimodal content identity on top of the same block hashing ──
+namespace multimodal {
+using ::require;
+
+static finer::mm::MmFeatureSpec image(
+  int64_t offset, int64_t length, uint8_t value = 0) {
+  finer::mm::MmFeatureSpec f;
+  f.identifier     = "untrusted-id";
+  f.mm_offset      = offset;
+  f.mm_length      = length;
+  f.image_grid_thw = {1, 1, length};
+  f.pixel_shape    = {length, 1};
+  f.pixel_dtype    = forch::DType::FP32;
+  f.pixel_bytes.assign(length * sizeof(float), value);
+  return f;
+}
+
+static std::vector<cache::MultimodalContentHash> ranges(
+  const std::vector<finer::mm::MmFeatureSpec> &images, int64_t length = 25) {
+  const struct {
+    struct {
+      int64_t patch_size = 1, spatial_merge_size = 1, in_channels = 1,
+              temporal_patch_size = 1;
+    } vision_config;
+    int64_t image_token_id = 9;
+  } config;
+  std::vector<cache::MultimodalContentHash> result;
+  finer::models::qwen_vision::prepare_request(config, 16,
+    std::vector<int64_t>(length, config.image_token_id), images, &result);
+  return result;
+}
+
+static cache::SlotMapConfig config() {
+  cache::SlotMapConfig cfg;
+  cfg.slots      = 2;
+  cfg.capacity   = 32;
+  cfg.block_size = 4;
+  cfg.num_pages  = 64;
+  cfg.paged = cfg.prefix_caching = true;
+  return cfg;
+}
+
+static void image_identity() {
+  auto       f        = image(6, 10);
+  const auto original = ranges({f});
+  f.identifier        = "another-id";
+  require(
+    ranges({f}) == original, "identifier must not partition equal pixels");
+  f.is_embed.assign(10, 1);
+  require(
+    ranges({f}) == original, "implicit and explicit all-true masks differ");
+  f.mm_offset = 10;
+  require(ranges({f})[0].content == original[0].content,
+    "moving an image changed its content digest");
+  f.pixel_bytes.back() = 1;
+  require(ranges({f})[0].content != original[0].content,
+    "whole image content must affect identity");
+  f             = image(6, 10);
+  f.pixel_dtype = forch::DType::BF16;
+  f.pixel_bytes.resize(f.mm_length * 2);
+  require(ranges({f})[0].content != original[0].content,
+    "dtype and shape must affect identity");
+  f                = image(6, 10);
+  f.image_grid_thw = {1, 2, 5};
+  require(ranges({f})[0].content != original[0].content,
+    "MRoPE grid missing from identity");
+  auto rejects = [](const std::vector<finer::mm::MmFeatureSpec> &images) {
+    try {
+      ranges(images);
+    } catch (const finer::engine::RequestRejected &) {
+      return true;
+    }
+    return false;
+  };
+  f.is_embed = {1};
+  require(rejects({f}), "malformed embedding mask accepted");
+  f.is_embed.assign(10, 1);
+  f.is_embed[2] = 0;
+  require(rejects({f}), "sparse embedding mask accepted");
+  require(rejects({image(6, 10), image(8, 4)}), "overlapping images accepted");
+  require(rejects({image(20, 10)}), "out-of-prompt image accepted");
+  f          = image(6, 10);
+  f.modality = 1;
+  require(rejects({f}), "unsupported video accepted");
+  f = image(6, 10);
+  f.pixel_bytes.clear();
+  require(rejects({f}), "missing pixels accepted");
+  require(ranges({}).empty() && ranges({image(6, 10)}, 35) == original,
+    "text suffix changed visual ranges");
+}
+
+static void block_offsets() {
+  const auto                 r = ranges({image(6, 10)});
+  const std::vector<int64_t> tokens(4, 9);
+  const auto                 plain = cache::hash_block({}, tokens, 4);
+  require(cache::hash_prefix_block({}, tokens, 4, 0, r) == plain,
+    "future image changed a text-only block");
+  const auto first  = cache::hash_prefix_block({}, tokens, 4, 4, r);
+  const auto middle = cache::hash_prefix_block({}, tokens, 4, 8, r);
+  const auto last   = cache::hash_prefix_block({}, tokens, 4, 12, r);
+  require(first != plain && middle != plain && last != plain && first != middle
+      && middle != last && first != last,
+    "relative offsets must distinguish image slices, including negative "
+    "offsets");
+  require(cache::hash_prefix_block({}, tokens, 4, 16, r) == plain,
+    "image ending exactly at block start still added an extra key");
+  const auto changed = ranges({image(6, 10, 1)});
+  require(cache::hash_prefix_block({}, tokens, 4, 4, changed) != first,
+    "changed image did not affect its first intersecting block");
+}
+
+static void reuse_and_continuation() {
+  cache::PagedSlotMap        kv(config());
+  const std::vector<int64_t> prompt(25, 9);
+  auto                       input    = ranges({image(6, 10), image(18, 2)});
+  const auto                 original = input;
+  require(kv.attach_prefix(0, prompt, {}, input) == 0, "cold image hit");
+  input.clear(); // SlotMap must retain metadata independently of the caller.
+  kv.commit({std::span(prompt).first(5), {}});
+  kv.commit({std::span(prompt).subspan(5, 6), {}});
+  kv.reset_slot(0);
+  require(kv.attach_prefix(1, prompt, {}, original) == 8,
+    "partial publication did not restore inside a spanning image");
+  kv.commit({{}, std::span(prompt).subspan(8, 9)});
+  kv.commit({{}, std::span(prompt).subspan(17)});
+  kv.reset_slot(1);
+  require(kv.attach_prefix(0, prompt, {}, original) == 24,
+    "continuation after restore lost image metadata");
+  kv.reset_slot(0);
+  require(
+    kv.attach_prefix(0, prompt, {}, ranges({image(6, 10, 1), image(18, 2)}))
+      == 4,
+    "changing first image must preserve only the leading complete text block");
+  kv.reset_slot(0);
+  require(
+    kv.attach_prefix(0, prompt, {}, ranges({image(6, 10), image(18, 2, 1)}))
+      == 16,
+    "changing later image invalidated earlier image or reused changed content");
+  kv.reset_slot(0);
+  require(
+    kv.attach_prefix(0, prompt) == 4, "text-only placeholders reused image KV");
+  kv.reset_slot(0);
+  require(
+    kv.attach_prefix(0, prompt, {}, ranges({image(7, 10), image(18, 2)})) == 4,
+    "moving image within a block did not invalidate its KV");
+  kv.reset_slot(0);
+  // A text-only cached request can seed the leading text of an image request.
+  require(kv.reset_prefix_cache(), "cache reset failed");
+  kv.attach_prefix(0, prompt);
+  kv.commit({prompt, {}});
+  kv.reset_slot(0);
+  require(kv.attach_prefix(0, prompt, {}, original) == 4,
+    "visual request did not reuse text-only prefix safely");
+  kv.reset_slot(0);
+  require(kv.reset_prefix_cache(), "range metadata leaked active pages");
+}
+
+static void multiple_images_in_block() {
+  cache::PagedSlotMap        kv(config());
+  const std::vector<int64_t> prompt(25, 9);
+  const auto                 a = image(5, 1), b = image(7, 2);
+  const auto                 original = ranges({a, b});
+  require(
+    original == ranges({b, a}), "input order changed logical image order");
+  kv.attach_prefix(0, prompt, {}, original);
+  kv.commit({prompt, {}});
+  kv.reset_slot(0);
+  require(kv.attach_prefix(0, prompt, {}, original) == 24, "multi-image miss");
+  kv.reset_slot(0);
+  auto changed           = b;
+  changed.pixel_bytes[0] = 1;
+  require(kv.attach_prefix(0, prompt, {}, ranges({a, changed})) == 4,
+    "second image in a block was omitted from the cache key");
+  kv.reset_slot(0);
+  require(kv.attach_prefix(0, prompt, {}, ranges({a})) == 4,
+    "removing an image in a block did not invalidate its key");
+  kv.reset_slot(0);
+  changed                = a;
+  changed.pixel_bytes[0] = 1;
+  require(kv.attach_prefix(0, prompt, {}, ranges({changed, b})) == 4,
+    "first image in a block was omitted from the cache key");
+  kv.reset_slot(0);
+}
+
+} // namespace multimodal
 
 int main() {
   try {
@@ -137,8 +325,13 @@ int main() {
       rejected = true;
     }
     require(rejected, "pool smaller than one context is rejected");
+
+    multimodal::image_identity();
+    multimodal::block_offsets();
+    multimodal::reuse_and_continuation();
+    multimodal::multiple_images_in_block();
     std::cout << "PASS prefix cache: SHA-256, chunk completion, last token, "
-                 "shared pages, usage, reset\n";
+                 "shared pages, usage, reset, multimodal identity\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

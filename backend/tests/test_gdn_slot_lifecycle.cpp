@@ -11,7 +11,7 @@ int main(int argc, char **argv) {
       throw std::runtime_error("usage: test_gdn_slot_lifecycle config.json");
     const auto j = nlohmann::json::parse(std::ifstream(argv[1]));
     const finer::engine::EngineConfig cfg(j.at("engine"));
-    if (cfg.max_num_request < 3 || cfg.n_context < 16)
+    if (cfg.decode_num_seqs() < 3 || cfg.n_context < 16)
       throw std::runtime_error("test requires B>=3 and C>=16");
     const auto options = j.value("model_options", nlohmann::json::object());
     const auto model   = j.at("model").get<std::string>();
@@ -25,29 +25,37 @@ int main(int argc, char **argv) {
           [](bool full) { return full; }))
       throw std::runtime_error("test requires an executed GDN layer");
     finer::models::qwen35::Qwen35Runner runner(cfg, model, options);
-    if (!cfg.optimization.fused_gdn_attention
-      && (runner.graph_infos().size() != 1
-        || runner.graph_infos().front().max_tokens_per_slot != 1))
-      throw std::runtime_error(
-        "FP32 eager GDR must expose only a one-token graph");
+    const auto                         &graphs = runner.graph_infos();
+    if (graphs.size() != 2
+      || graphs[1].kind != finer::engine::GraphKind::Prefill
+      || graphs[1].max_total_tokens != cfg.prefill_graph_num_tokens()
+      || (!cfg.optimization.fused_gdn_attention
+        && graphs[1].max_tokens_per_slot != 1))
+      throw std::runtime_error("missing the independently sized prefill graph");
     const std::vector<int64_t> prompt{101, 102, 103};
-    std::vector<int64_t>       positions(cfg.max_num_request, 0);
+    std::vector<int64_t>       positions(cfg.decode_num_seqs(), 0);
     auto admit = [&](int64_t slot) { runner.admit_request(slot, prompt, {}); };
-    auto step  = [&](bool slot1, bool slot2) {
-      std::vector<std::vector<int64_t>>    tokens(cfg.max_num_request);
-      std::vector<finer::engine::SlotStep> slots(cfg.max_num_request);
+    const int eager_prefill = !cfg.optimization.fused_gdn_attention
+        && cfg.prefill_graph_num_tokens() >= 3
+      ? 1
+      : 0;
+    auto      step          = [&](bool slot1, bool slot2, int graph = 0) {
+      std::vector<std::vector<int64_t>>    tokens(cfg.decode_num_seqs());
+      std::vector<finer::engine::SlotStep> slots(cfg.decode_num_seqs());
       tokens[0] = {300 + positions[0]};
       for (int64_t sid = 1; sid <= 2; ++sid)
         if (sid == 1 ? slot1 : slot2)
           tokens[sid] = {prompt.at(positions[sid])};
-      for (int64_t sid = 0; sid < cfg.max_num_request; ++sid)
+      for (int64_t sid = 0; sid < cfg.decode_num_seqs(); ++sid)
         slots[sid] = {positions[sid], tokens[sid]};
-      auto out = runner.step(0, slots);
+      if (!runner.can_run(graph, slots))
+        throw std::runtime_error("test exceeds KV capacity");
+      auto out = runner.step(graph, slots);
       for (const auto &row : out.vals)
         for (auto v : row)
           if (!std::isfinite(v))
             throw std::runtime_error("nonfinite output");
-      for (int64_t sid = 0; sid < cfg.max_num_request; ++sid)
+      for (int64_t sid = 0; sid < cfg.decode_num_seqs(); ++sid)
         positions[sid] += tokens[sid].size();
       return out;
     };
@@ -55,18 +63,20 @@ int main(int argc, char **argv) {
     admit(1);
     std::vector<finer::engine::StepOutput> reference;
     for (size_t i = 0; i < prompt.size(); ++i)
-      reference.push_back(step(true, false));
+      reference.push_back(step(true, false, eager_prefill));
     runner.reset_slot(1); // release; slot 2 has never admitted a request
     positions[1] = 0;
     for (int i = 0; i < 5; ++i)
-      step(false, false); // another request keeps padding execution alive
+      step(false, false, eager_prefill);
     admit(1);
     admit(2);
     // Eager attention reduces over a flattened cache; slot placement can
     // change FP32 summation rounding. BSND should remain bitwise identical.
     const float tolerance = cfg.optimization.fuse_attention ? 0.F : 1e-5F;
     for (size_t i = 0; i < prompt.size(); ++i) {
-      const auto out = step(true, true);
+      if (i > 0)
+        step(false, false, eager_prefill);
+      const auto out = step(true, true, eager_prefill);
       for (int64_t sid : {1, 2})
         if (out.indices[sid] != reference[i].indices[1]
           || !std::equal(out.vals[sid].begin(), out.vals[sid].end(),

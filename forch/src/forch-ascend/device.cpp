@@ -6,6 +6,7 @@
 
 #include <acl/acl.h>
 #include <string>
+#include <vector>
 
 namespace forch {
 namespace {
@@ -50,9 +51,45 @@ struct AscendImpl final : Device::Impl {
     check(aclrtMemcpy(dst, bytes, src, bytes, ACL_MEMCPY_HOST_TO_DEVICE),
       "aclrtMemcpy H2D");
   }
+  void host_to_device_batch(
+    std::span<const Device::Copy> copies) const override {
+    std::vector<void *> destinations, sources;
+    std::vector<size_t> sizes;
+    destinations.reserve(copies.size());
+    sources.reserve(copies.size());
+    sizes.reserve(copies.size());
+    for (const auto &copy : copies) {
+      if (!copy.bytes)
+        continue;
+      destinations.push_back(copy.dst);
+      // ACL's batch signature is mutable, but H2D only reads the sources.
+      sources.push_back(const_cast<void *>(copy.src));
+      sizes.push_back(copy.bytes);
+    }
+    if (sizes.empty())
+      return;
+    if (sizes.size() == 1) {
+      host_to_device(destinations[0], sources[0], sizes[0]);
+      return;
+    }
+    aclrtMemcpyBatchAttr attributes{};
+    attributes.srcLoc = {0, ACL_MEM_LOCATION_TYPE_HOST};
+    attributes.dstLoc = {
+      static_cast<uint32_t>(id), ACL_MEM_LOCATION_TYPE_DEVICE};
+    size_t attribute_index = 0;
+    check(aclrtMemcpyBatchV2(destinations.data(), sizes.data(), sources.data(),
+            sizes.data(), sizes.size(), &attributes, &attribute_index, 1),
+      "aclrtMemcpyBatchV2 H2D");
+  }
   void device_to_host(void *dst, const void *src, size_t bytes) const override {
     check(aclrtMemcpy(dst, bytes, src, bytes, ACL_MEMCPY_DEVICE_TO_HOST),
       "aclrtMemcpy D2H");
+  }
+
+  void device_to_device(
+    void *dst, const void *src, size_t bytes) const override {
+    check(aclrtMemcpy(dst, bytes, src, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE),
+      "aclrtMemcpy D2D");
   }
 };
 

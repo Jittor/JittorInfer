@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
     extra.key_rope    = kr;
     extra.block_table = op::create_input({B, C}, DType::INT32).set_name("bt");
     extra.actual_seq_lengths_kv =
-      op::create_input({B}, DType::INT64, true).set_name("lengths");
+      op::create_input({B}, DType::INT64).set_name("lengths");
     FIA::Options opt(H);
     opt.input_layout        = FIA::InputLayout::BSND;
     opt.num_key_value_heads = 1;
@@ -83,11 +83,18 @@ int main(int argc, char **argv) {
       x.key_rope = op::create_input({blocks, P, R / 2}, DType::BF16);
       (void)op::fused_infer_attention(opt)(q, k, k, x);
     });
-    GEBackend backend(AscendDevice::from_env());
-    auto      graph =
-      backend.build(Graph({out}), {.enable_host_input_indexes = false});
+    auto      device = forch::AscendDevice::from_env();
+    GEBackend backend(device);
+    auto      graph = backend.build(Graph({out}));
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
     std::vector<uint16_t> qv(B * H * D), qrv(B * H * R);
     for (size_t i = 0; i < qv.size(); ++i)
       qv[i] = bf(sample(i + 1));
@@ -114,21 +121,20 @@ int main(int argc, char **argv) {
             krv[row * R + r] = bf(4 * sample((b * C * P + t) * R + r + 777));
         }
       }
-      auto result =
-        graph
-          .run({op::load_from_buffer(Buffer(qv.data()), q.shape(), DType::BF16)
-                  .set_name("q"),
-            op::load_from_buffer(Buffer(kv.data()), k.shape(), DType::BF16)
-              .set_name("latent"),
-            op::load_from_buffer(Buffer(qrv.data()), qr.shape(), DType::BF16)
-              .set_name("qr"),
-            op::load_from_buffer(Buffer(krv.data()), kr.shape(), DType::BF16)
-              .set_name("kr"),
-            op::load_from_vector(std::vector<int32_t>(table), {B, C})
-              .set_name("bt"),
-            op::load_from_vector(std::vector<int64_t>(lengths), {B})
-              .set_name("lengths")})
-          .get("out");
+      auto outputs = graph.run(
+        {op::load_from_buffer(Buffer(qv.data()), q.shape(), DType::BF16)
+            .set_name("q"),
+          op::load_from_buffer(Buffer(kv.data()), k.shape(), DType::BF16)
+            .set_name("latent"),
+          op::load_from_buffer(Buffer(qrv.data()), qr.shape(), DType::BF16)
+            .set_name("qr"),
+          op::load_from_buffer(Buffer(krv.data()), kr.shape(), DType::BF16)
+            .set_name("kr"),
+          op::load_from_vector(std::vector<int32_t>(table), {B, C})
+            .set_name("bt"),
+          op::load_from_vector(std::vector<int64_t>(lengths), {B})
+            .set_name("lengths")});
+      auto result = outputs.get("out") | to_host(backend);
       if (result.shape() != q.shape() || result.dtype() != DType::BF16)
         throw std::runtime_error("invalid runtime output metadata");
       const auto *actual = static_cast<const uint16_t *>(result.get_data());

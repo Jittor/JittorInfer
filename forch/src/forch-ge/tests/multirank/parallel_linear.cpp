@@ -66,7 +66,8 @@ void check(const Tensor &got, const Shape &shape, DType dtype,
         + std::to_string(values[i]) + " expected "
         + std::to_string(expected[i]));
 }
-void run(GEBackend &backend, ProcessGroup group, DType dtype, bool bias) {
+void run(const forch::Device &device, GEBackend &backend, ProcessGroup group,
+  DType dtype, bool bias) {
   constexpr int64_t m = 3, k = 8, n = 8;
   auto x = matrix(m, k, 11), w = matrix(n, k, 23), w2 = matrix(n, n, 47);
   std::vector<float> b(n), b2(n);
@@ -105,18 +106,32 @@ void run(GEBackend &backend, ProcessGroup group, DType dtype, bool bias) {
                     .set_name(std::string("parallel_linear_")
                       + mr::dtype_name(dtype) + (bias ? "_bias" : "_no_bias")));
   graph.compile();
-  graph.load();
+  {
+    const auto memory       = graph.memory_requirements();
+    auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.input_bytes));
+    auto buffer_output = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.output_bytes));
+    graph.load(buffer_input, buffer_output);
+  }
   mr::FeedArena arena;
-  auto          outputs = graph.run({arena.feed({m, k}, dtype, x, "x"),
-             arena.feed({m, local_k}, dtype, local_x, "local_x")});
-  check(outputs.get("column"), {m, local_n}, dtype, local_ref);
-  check(outputs.get("row"), {m, n}, dtype, full);
-  check(outputs.get("chain"), {m, n}, dtype, chain_ref);
-  check(outputs.get("batched"), {1, m, n}, dtype, chain_ref);
+  auto          outputs     = graph.run({arena.feed({m, k}, dtype, x, "x"),
+                 arena.feed({m, local_k}, dtype, local_x, "local_x")});
+  auto          column_host = outputs.get("column") | to_host(backend);
+  check(column_host, {m, local_n}, dtype, local_ref);
+  auto row_host = outputs.get("row") | to_host(backend);
+  check(row_host, {m, n}, dtype, full);
+  auto chain_host = outputs.get("chain") | to_host(backend);
+  check(chain_host, {m, n}, dtype, chain_ref);
+  auto batched_host = outputs.get("batched") | to_host(backend);
+  check(batched_host, {1, m, n}, dtype, chain_ref);
   std::cout << "PASS rank=" << group.rank_id()
             << " dtype=" << mr::dtype_name(dtype) << " bias=" << bias
             << " column, row, column->row, batched; host reference exact\n";
 }
+// Keep differently sized communication graphs loaded together. Poisoning the
+// arena before every run also verifies that feature contents are not
+// persistent.
 } // namespace
 
 int main() {
@@ -126,10 +141,11 @@ int main() {
       std::cout << "SKIP: requires 2, 4 or 8 ranks\n";
       return 0;
     }
-    GEBackend backend(AscendDevice::from_env());
+    auto      device = forch::AscendDevice::from_env();
+    GEBackend backend(device);
     for (auto dtype : {DType::FP32, DType::BF16, DType::FP16})
       for (bool bias : {false, true})
-        run(backend, group, dtype, bias);
+        run(device, backend, group, dtype, bias);
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

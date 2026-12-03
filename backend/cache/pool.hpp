@@ -10,6 +10,7 @@
 #include <forch/ops/const.hpp>
 #include <forch/ops/input.hpp>
 #include <forch/ops/reshape.hpp>
+#include <forch/ops/scatter_nd_update.hpp>
 #include <forch/ops/scatter_update.hpp>
 
 #include <cstdint>
@@ -61,7 +62,8 @@ public:
   /// Graph placeholder, reused by every graph and layer step.
   forch::Tensor input() {
     if (!input_)
-      input_ = forch::op::create_input({rows_, width_}, dtype_)
+      input_ = forch::op::create_input(
+        {rows_, width_}, dtype_, forch::op::InputPlacement::Device)
                  .set_name(tensor_name());
     return *input_;
   }
@@ -73,17 +75,21 @@ public:
   }
 
   /// Write updates [n, width] into rows [n]; returns the whole updated pool.
-  forch::Tensor scatter(const forch::Tensor &rows, forch::Tensor updates) {
+  forch::Tensor scatter(
+    const forch::Tensor &rows, forch::Tensor updates, bool nd = false) {
+    if (nd)
+      return forch::op::scatter_nd_update()(input(),
+        rows | forch::op::reshape({rows.shape()[0], 1}), std::move(updates));
     return forch::op::scatter_update()(input(), rows, std::move(updates));
   }
 
   /// Overwrite every row in order (recurrent state already in slot order).
-  forch::Tensor overwrite(const forch::Tensor &updates) {
+  forch::Tensor overwrite(const forch::Tensor &updates, bool nd = false) {
     std::vector<int64_t> iota(static_cast<size_t>(rows_));
     for (int64_t i = 0; i < rows_; ++i)
       iota[i] = i;
     return scatter(forch::op::load_from_vector(std::move(iota), {rows_}),
-      updates | forch::op::reshape({rows_, width_}));
+      updates | forch::op::reshape({rows_, width_}), nd);
   }
 
   /// Zero the row selected by INT64 [1] on device. load_from_buffer does not

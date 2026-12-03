@@ -120,7 +120,7 @@ int main(int argc, char **argv) {
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
         .count();
     nlohmann::json report     = {{"model", cfg.model.string()}, {"tp", world},
-          {"context", context}, {"slots", cfg.engine.max_num_request},
+          {"context", context}, {"slots", cfg.engine.decode_num_seqs()},
           {"pool_pages", cfg.engine.kv_cache.num_pages}, {"serial_seconds", serial},
           {"mixed_seconds", mixed}, {"mixed_steps", steps},
           {"preemptions", scheduler.preemptions()}, {"requests", count},

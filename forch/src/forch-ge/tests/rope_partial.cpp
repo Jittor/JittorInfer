@@ -142,7 +142,7 @@ static TensorList feed(const std::string &name, std::vector<float> x,
 }
 
 // ── 用例 1：facade 全宽 baseline ─────────────────────────────────────────
-static int case_baseline(GEBackend &backend) {
+static int case_baseline(const forch::Device &device, GEBackend &backend) {
   auto x   = make_x();
   auto uc  = make_unique_table(0.0F);
   auto us  = make_unique_table(1.3F);
@@ -161,14 +161,21 @@ static int case_baseline(GEBackend &backend) {
     {.precision_mode = GEBackend::GEBuildOptions::PrecisionMode::AutoToFP16});
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "case1: compile/load failed: " << e.what() << std::endl;
     return 1;
   }
-  auto        outputs = graph.run(feed("b", x, cf, sf, {kS, 1, kD}));
-  const auto *got =
-    reinterpret_cast<const float *>(outputs.get("b.out").get_data());
+  auto        outputs    = graph.run(feed("b", x, cf, sf, {kS, 1, kD}));
+  auto        host_b_out = outputs.get("b.out") | forch::to_host(backend);
+  const auto *got = reinterpret_cast<const float *>(host_b_out.get_data());
   if (!almost_equal(got, exp.data(), exp.size())) {
     std::cerr << "case1 baseline: MISMATCH" << std::endl;
     return 1;
@@ -180,7 +187,7 @@ static int case_baseline(GEBackend &backend) {
 // ── 用例 2：组合兜底 slice → rope(kRot) → cat（生产路径）─────────────────
 // 对应 qwen3 的 fuse_rope=true 路径作用于 64 维 slice；eager 参考路径直接
 // 复用 finer common-model.hpp::apply_rope_half，不在本测试范围。
-static int case_compose(GEBackend &backend) {
+static int case_compose(const forch::Device &device, GEBackend &backend) {
   auto x   = make_x();
   auto uc  = make_unique_table(2.5F);
   auto us  = make_unique_table(0.8F);
@@ -205,14 +212,21 @@ static int case_compose(GEBackend &backend) {
     {.precision_mode = GEBackend::GEBuildOptions::PrecisionMode::AutoToFP16});
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "case2: compile/load failed: " << e.what() << std::endl;
     return 1;
   }
-  auto        outputs = graph.run(feed("c", x, cr, sr, {kS, 1, kRot}));
-  const auto *got =
-    reinterpret_cast<const float *>(outputs.get("c.out").get_data());
+  auto        outputs    = graph.run(feed("c", x, cr, sr, {kS, 1, kRot}));
+  auto        host_c_out = outputs.get("c.out") | forch::to_host(backend);
+  const auto *got = reinterpret_cast<const float *>(host_c_out.get_data());
   if (!almost_equal(got, exp.data(), exp.size())) {
     std::cerr << "case2 compose fallback: MISMATCH" << std::endl;
     return 1;
@@ -242,7 +256,7 @@ static int case_compose(GEBackend &backend) {
 // cos/sin 与 x 可广播，窄表直接被拒。facade 保持 == D。
 // 保留本用例：未来 CANN 升级后重跑，若变 ACCEPTED+MATCH 可再考虑窄表直用。
 // 当前运行时本用例会在 facade shape() 处抛 REJECTED，属预期。
-static void case_kernel_probe(GEBackend &backend) {
+static void case_kernel_probe(const forch::Device &device, GEBackend &backend) {
   auto x   = make_x();
   auto uc  = make_unique_table(0.0F);
   auto us  = make_unique_table(1.3F);
@@ -256,15 +270,21 @@ static void case_kernel_probe(GEBackend &backend) {
   auto out    = op::rotary_position_embedding(
     op::RotaryPositionEmbedding::Mode::Half)(x_in, cos_in, sin_in)
                .set_name("p.out");
-
   try {
     auto graph = backend.build(forch::Graph({out}).set_name("rope_probe"),
       {.precision_mode = GEBackend::GEBuildOptions::PrecisionMode::AutoToFP16});
     graph.compile();
-    graph.load();
-    auto        outputs = graph.run(feed("p", x, cr, sr, {kS, 1, kRot}));
-    const auto *got =
-      reinterpret_cast<const float *>(outputs.get("p.out").get_data());
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
+    auto        outputs    = graph.run(feed("p", x, cr, sr, {kS, 1, kRot}));
+    auto        host_p_out = outputs.get("p.out") | forch::to_host(backend);
+    const auto *got = reinterpret_cast<const float *>(host_p_out.get_data());
     if (almost_equal(got, exp.data(), exp.size())) {
       std::cout
         << "[case3] kernel probe: ACCEPTED + MATCH → kernel 原生支持 partial，"
@@ -285,15 +305,16 @@ static void case_kernel_probe(GEBackend &backend) {
 }
 
 int main() {
-  GEBackend backend(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend(device);
 
-  if (case_baseline(backend) != 0) {
+  if (case_baseline(device, backend) != 0) {
     return 1;
   }
-  if (case_compose(backend) != 0) {
+  if (case_compose(device, backend) != 0) {
     return 2;
   }
-  case_kernel_probe(backend);
+  case_kernel_probe(device, backend);
 
   std::cout << "rope_partial probe done." << std::endl;
   return 0;

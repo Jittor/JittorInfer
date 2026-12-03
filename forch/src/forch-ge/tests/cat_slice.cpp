@@ -22,7 +22,7 @@ static bool almost_equal(
   return true;
 }
 
-int test_cat(Backend &backend) {
+int test_cat(const forch::Device &device, Backend &backend) {
   // concat along dim 1: shapes {2,2} + {2,3} -> {2,5}
   Shape              a_shape   = {2, 2};
   Shape              b_shape   = {2, 3};
@@ -40,7 +40,14 @@ int test_cat(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "cat: compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -55,8 +62,10 @@ int test_cat(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  const float *out_ptr = reinterpret_cast<const float *>(
-    outputs.get(std::string("cat_output")).get_data());
+  auto host_output =
+    outputs.get(std::string("cat_output")) | forch::to_host(backend);
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   std::vector<float> expected = {1, 2, 5, 6, 7, 3, 4, 8, 9, 10};
   // expected laid out row-major: row0: [1,2,5,6,7], row1: [3,4,8,9,10]
@@ -77,7 +86,7 @@ int test_cat(Backend &backend) {
   return 0;
 }
 
-int test_slice(Backend &backend) {
+int test_slice(const forch::Device &device, Backend &backend) {
   // input 3x4, slice begin {1,1}, end {3,3} -> output 2x2
   Shape              in_shape  = {3, 4};
   std::vector<float> in_data   = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
@@ -94,7 +103,14 @@ int test_slice(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "slice: compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -106,8 +122,10 @@ int test_slice(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  const float *out_ptr = reinterpret_cast<const float *>(
-    outputs.get(std::string("slice_output")).get_data());
+  auto host_output =
+    outputs.get(std::string("slice_output")) | forch::to_host(backend);
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   // expected slice (rows 1..2, cols 1..2): [[6,7],[10,11]]
   std::vector<float> expected = {6, 7, 10, 11};
@@ -124,7 +142,8 @@ int test_slice(Backend &backend) {
   return 0;
 }
 
-int test_rotate_half_by_slice_cat(Backend &backend) {
+int test_rotate_half_by_slice_cat(
+  const forch::Device &device, Backend &backend) {
   // rotate half on dim 1 by swapping two equal halves using slice + cat
   // input shape {2,4}: [x1, x2] -> [x2, x1]
   Shape              in_shape  = {2, 4};
@@ -152,7 +171,14 @@ int test_rotate_half_by_slice_cat(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "rotate_half: compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -164,8 +190,10 @@ int test_rotate_half_by_slice_cat(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  const float *out_ptr = reinterpret_cast<const float *>(
-    outputs.get(std::string("rotate_output")).get_data());
+  auto host_output =
+    outputs.get(std::string("rotate_output")) | forch::to_host(backend);
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   std::vector<float> expected = {-3, -4, 1, 2, -7, -8, 5, 6};
 
@@ -185,17 +213,18 @@ int test_rotate_half_by_slice_cat(Backend &backend) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   int r = 0;
-  r     = test_cat(backend);
+  r     = test_cat(device, backend);
   if (r != 0)
     return r;
-  r = test_slice(backend);
+  r = test_slice(device, backend);
   if (r != 0)
     return r;
-  r = test_rotate_half_by_slice_cat(backend);
+  r = test_rotate_half_by_slice_cat(device, backend);
   if (r != 0)
     return r;
 

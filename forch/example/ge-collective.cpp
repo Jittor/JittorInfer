@@ -22,16 +22,22 @@ int main() {
     return 1;
   }
 
-  GEBackend backend(AscendDevice::from_env());
+  auto      device = AscendDevice::from_env();
+  GEBackend backend(device);
   auto      x     = op::create_input({1}, DType::FP32).set_name("x");
   auto      y     = op::all_reduce(x, group).set_name("sum");
   auto      graph = backend.build(Graph({y}).set_name("example-ge-collective"));
   graph.compile();
-  graph.load();
+  const auto graph_memory       = graph.memory_requirements();
+  auto       graph_buffer_input = std::make_shared<forch::Device::Buffer>(
+    device.allocate(graph_memory.input_bytes));
+  auto graph_buffer_output = std::make_shared<forch::Device::Buffer>(
+    device.allocate(graph_memory.output_bytes));
+  graph.load(graph_buffer_input, graph_buffer_output);
 
   const float value  = static_cast<float>(group.rank_id() + 1);
   auto        data   = op::load_from_vector<float>({value}, {1}).set_name("x");
-  auto        result = graph.run({data}).get("sum");
+  auto        result = graph.run({data}).get("sum") | to_host(backend);
   if (result.shape() != Shape{1} || result.dtype() != DType::FP32) {
     std::cerr << "Unexpected all_reduce output shape or dtype.\n";
     return 1;

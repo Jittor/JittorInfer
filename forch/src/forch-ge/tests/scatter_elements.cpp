@@ -66,9 +66,9 @@ static std::vector<float> scatter_reference(const std::vector<float> &var,
   return out;
 }
 
-static int run_scatter_case(Backend &backend, const Shape &shape,
-  std::vector<float> var, std::vector<int32_t> indices, int64_t axis,
-  std::vector<float> updates, const std::string &reduction,
+static int run_scatter_case(const forch::Device &device, Backend &backend,
+  const Shape &shape, std::vector<float> var, std::vector<int32_t> indices,
+  int64_t axis, std::vector<float> updates, const std::string &reduction,
   const char *case_name) {
   std::cout << "  [" << case_name << "] reduction=" << reduction
             << " axis=" << axis << " ... " << std::flush;
@@ -87,7 +87,14 @@ static int run_scatter_case(Backend &backend, const Shape &shape,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -103,7 +110,8 @@ static int run_scatter_case(Backend &backend, const Shape &shape,
   auto upd_t = op::load_from_vector(std::move(updates), shape)
                  .set_name(std::string(case_name) + "_updates");
   auto outputs = graph.run({var_t, idx_t, upd_t});
-  auto out_t   = outputs.get(std::string(case_name) + "_out");
+  auto out_t =
+    outputs.get(std::string(case_name) + "_out") | forch::to_host(backend);
 
   const float *ptr = reinterpret_cast<const float *>(out_t.get_data());
   if (!floats_match(ptr, expected.data(), expected.size())) {
@@ -124,7 +132,8 @@ static int run_scatter_case(Backend &backend, const Shape &shape,
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   {
@@ -133,8 +142,8 @@ int main() {
     std::vector<float>   var   = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
     std::vector<int32_t> idx   = {2, 0, 1, 0, 2, 1};
     std::vector<float>   upd   = {1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
-    int                  r     = run_scatter_case(
-      backend, shape, var, idx, /*axis=*/1, upd, "add", "scatter_add_counts");
+    int r = run_scatter_case(device, backend, shape, var, idx, /*axis=*/1, upd,
+      "add", "scatter_add_counts");
     if (r != 0)
       return r;
   }
@@ -144,8 +153,8 @@ int main() {
     std::vector<float>   var   = {1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
     std::vector<int32_t> idx   = {2, 0, 1, 1, 0, 2};
     std::vector<float>   upd   = {10.0F, 20.0F, 30.0F, 40.0F, 50.0F, 60.0F};
-    int r = run_scatter_case(backend, shape, var, idx, /*axis=*/0, upd, "none",
-      "scatter_replace_axis0");
+    int r = run_scatter_case(device, backend, shape, var, idx, /*axis=*/0, upd,
+      "none", "scatter_replace_axis0");
     if (r != 0)
       return r;
   }
@@ -155,8 +164,8 @@ int main() {
     std::vector<float>   var   = {0.0F, 0.0F, 0.0F, 0.0F};
     std::vector<int32_t> idx   = {3, 1, 1, 2};
     std::vector<float>   upd   = {7.0F, 8.0F, 9.0F, 10.0F};
-    int                  r     = run_scatter_case(
-      backend, shape, var, idx, /*axis=*/0, upd, "none", "scatter_replace_1d");
+    int r = run_scatter_case(device, backend, shape, var, idx, /*axis=*/0, upd,
+      "none", "scatter_replace_1d");
     if (r != 0)
       return r;
   }

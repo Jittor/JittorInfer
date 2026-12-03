@@ -20,6 +20,16 @@ void Device::host_to_device(void *dst, const void *src, size_t bytes) const {
   _impl->host_to_device(dst, src, bytes);
 }
 
+void Device::host_to_device_batch(std::span<const Copy> copies) const {
+  for (const auto &copy : copies) {
+    if (copy.bytes && (!copy.dst || !copy.src))
+      throw forch::exception(
+        "host_to_device_batch: null pointer with non-zero size");
+  }
+  if (!copies.empty())
+    _impl->host_to_device_batch(copies);
+}
+
 void Device::device_to_host(void *dst, const void *src, size_t bytes) const {
   if (bytes == 0) {
     return;

@@ -92,7 +92,10 @@ CMAKE_BUILD_TYPE=Release bash script/build-backend.sh
 默认构建根目录为 `build/`，三个 C++ 构建脚本分别使用其下的 `third_party/`、
 `forch/` 和 `backend/` 子目录。`BUILD_DIR` 表示共同的构建根目录，
 但启动脚本仍固定使用 `build/backend/engine_server`，本文请保留默认路径。
-可设置 `NPROC` 控制 C++ 编译并行数。
+`build-forch.sh` 在 `build/es/installed` 标记不存在时，先用当前 CANN 工具包
+生成并安装 ES 绑定，默认使用 `build/es-build/` 和 `build/es/`；成功后创建标记，
+后续调用跳过 ES 阶段并继续构建 Forch。ES 目录统一由 `BUILD_DIR` 决定；
+ES 和 Forch 统一使用 `CMAKE_BUILD_TYPE`；可设置 `NPROC` 控制各 C++ 构建阶段的编译并行数。
 
 ## 单卡示例
 
@@ -191,10 +194,15 @@ DEVICES=0,1 bash script/run-server.sh local.qwen3.5-tp.json
 | Qwen3 MoE | BF16 | [30B-A3B](../backend/config/example_qwen3_moe_server.json) | [TP2](../backend/config/example_qwen3_moe_tp.json) |
 | Llama 2 / 3.x | FP16 | [Llama-2-7B](../backend/config/example_llama.json) | [TP2](../backend/config/example_llama_tp.json) |
 | DeepSeek-V2 / V2-Lite | BF16 | [V2-Lite-Chat](../backend/config/example_deepseek_v2_server.json) | [TP2](../backend/config/example_deepseek_v2_tp.json) |
+| Qwen3.8 + DFlash2 投机解码 | BF16 | 暂无单卡示例 | [TP2](../backend/config/example_qwen3_8_dflash2_tp2.json) / [TP4](../backend/config/example_qwen3_8_dflash2_tp4.json) |
 
 配置是部署起点，不代表所有规模和卡数的组合均可直接运行。未列出的架构、量化或
 视觉变体不自动包含在支持范围内。Qwen3.8 示例通过
 `model_options.gdn_param_dtype="bf16"` 声明 GDN 参数的存储精度，需与实际权重一致。
+
+投机解码需要额外的 DFlash2 草稿模型目录，并在 `engine.draft` 中配置草稿数与验证
+策略，字段与约束见 [配置参考](configuration.md#enginedraft投机解码)；它只改变生成
+速度，不改变输出分布。
 
 ## 配置与兼容性
 
@@ -205,8 +213,8 @@ DEVICES=0,1 bash script/run-server.sh local.qwen3.5-tp.json
 | --- | --- |
 | `model` | 本地 Hugging Face 模型目录 |
 | `engine.n_context` | 每个请求的上下文容量，包含 prompt 与已生成 token |
-| `engine.max_num_request` | 同时执行的请求槽数；额外请求排队 |
-| `engine.max_num_batched_tokens` | 预填充 / 混合步骤的总 token 预算，须不小于槽数 |
+| `engine.decode_num_seqs` | 同时执行的请求槽数；额外请求排队 |
+| `engine.prefill_graph_num_tokens` | Prefill 图的总 token 预算，与 decode 槽数独立 |
 | `engine.tensor_parallel_size` | TP 进程数，默认 1 |
 | `engine.kv_cache.*` | 分页开关、前缀复用、页大小、页池容量及淘汰策略，详见配置参考 |
 | `engine.logits_topk` | NPU 侧候选裁剪上限，必须为正；CPU 在这些候选上采样 |
@@ -217,10 +225,10 @@ DEVICES=0,1 bash script/run-server.sh local.qwen3.5-tp.json
 | `server.engine_ready_timeout_secs` | 等待引擎就绪的超时，大图编译较慢时可调大 |
 | `model_options.gdn_param_dtype` | Qwen3.5 / 3.8 的 GDN 参数存储精度声明 |
 
-- **Qwen3.5 / 3.8 预算**：默认融合 GDN 路径要求
-  `max_num_batched_tokens = max_num_request × k`，其中整数 `1 ≤ k ≤ 8`。
-  Qwen3.5 dense / MoE 共用这一约束。`k=1` 时预填充与解码共用逐 token 图；
-  其他模型可在总预算内灵活分配预填充 token。
+- Prefill 和 decode 分步执行。`prefill_graph_num_tokens` 和
+  `decode_num_seqs` 均支持填正整数或正整数数组（多档静态图）：前者控制 prefill
+  总 token 预算，后者控制 decode/verify 序列槽数（其最大值同时作为槽池上限与
+  prefill 图固定的序列槽维）。
 - **MoE 并行**：当前是专家中间通道的 TP 切分，不是按专家分布到各卡的 EP。
   `fuse_moe=true` 采用稀疏派发、GroupedMatmul 与结果合并；从对应 MoE 示例开始，
   不要仅替换 dense 配置中的模型路径而忽略容量和优化选项。
@@ -235,7 +243,8 @@ DEVICES=0,1 bash script/run-server.sh local.qwen3.5-tp.json
   其 full-attention 缓存仍可分页。机制说明见 [KV cache 与 attention](kv-cache.md)。
 - **当前服务范围**：纯文本生成、单机 TP；尚未实现视觉编码和动态形状执行。
 - **API 兼容范围**：不等同于完整 vLLM 功能集。`frequency_penalty`、`presence_penalty`、
-  `repetition_penalty` 与 `min_tokens` 尚未实现，非默认设置会被忽略并告警。
+  `repetition_penalty` 尚未实现，非默认设置会被忽略并告警。请求的 `min_tokens`
+  已支持：生成长度达到阈值前屏蔽 EOS/stop token；不覆盖最大生成长度与上下文上限。
 
 ## 调试与评测
 

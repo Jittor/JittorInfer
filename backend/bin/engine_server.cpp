@@ -108,7 +108,7 @@ int main(int argc, char *argv[]) {
   spdlog::info("finer-engine-server: handshake={}, engine_index={}, max_bs={}, "
                "max_model_len={}",
     bin_cfg.server.handshake_address, bin_cfg.server.engine_index,
-    bin_cfg.server.max_num_request, bin_cfg.server.max_model_len);
+    bin_cfg.server.decode_num_seqs, bin_cfg.server.max_model_len);
 
   // 先握手注册（HELLO→INIT），再编译图：前端立刻看到引擎注册，大图编译
   // 只消耗前端 READY 阶段的超时预算（两阶段各自独立计时）

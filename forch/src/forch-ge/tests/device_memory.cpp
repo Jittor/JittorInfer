@@ -41,6 +41,7 @@ struct CountingImpl final : Device::Impl {
     throw forch::exception("injected copy failure");
   }
   void device_to_host(void *, const void *, size_t) const override {}
+  void device_to_device(void *, const void *, size_t) const override {}
 
 private:
   int &frees;
@@ -65,7 +66,7 @@ void check_buffer_lifetime() {
       device.host_to_device(buffer.data(), &value, sizeof(value));
     });
     require(frees == 1, "failed transfer must release its buffer");
-    retained = std::make_shared<Device::Buffer>(device.allocate(1));
+    retained = std::make_shared<forch::Device::Buffer>(device.allocate(1));
   }
   auto alias = retained;
   retained.reset();

@@ -1,0 +1,29 @@
+{
+  "model": "/path/to/Qwen3-VL-4B-Instruct",
+  "model_options": {
+    "vision_canvases": [1024]
+  },
+  "engine": {
+    "n_context": 8192,
+    "decode_num_seqs": [1, 4],
+    "prefill_graph_num_tokens": [128, 512, 2048],
+    "logits_topk": 128,
+    "graph_build_threads": 16,
+    "kv_cache": {
+      "paged": true,
+      "prefix_caching": true,
+      "block_size": 128,
+      "eviction_policy": "lru"
+    },
+    "optimization": {
+      "ge_precision_mode": "auto_bf16",
+      "fuse_rope": true,
+      "fuse_attention": true
+    }
+  },
+  "frontend": {
+    "served_model_name": "qwen3-vl",
+    "port": 8000,
+    "engine_ready_timeout_secs": 1800
+  }
+}

@@ -15,6 +15,7 @@
 #include "forch/backend/forch-ge.hpp"
 #include "forch/forch.hpp"
 #include "forch/ops/const.hpp"
+#include "forch/ops/function.hpp"
 #include "forch/ops/input.hpp"
 
 #include <iostream>
@@ -36,7 +37,8 @@ static bool floats_equal(const float *a, const float *b, size_t n) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   auto in_x = op::create_input({2, 4}, DType::FP32).set_name("x");
@@ -62,7 +64,14 @@ int main() {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
     std::cout << "moe_v3 compiled" << std::endl;
   } catch (const std::exception &err) {
     std::cerr << "moe_v3 compile/load failed: " << err.what() << std::endl;
@@ -75,12 +84,16 @@ int main() {
   auto e_t = op::load_from_vector(std::move(e), {2, 3}).set_name("expert_idx");
   auto outputs = graph.run({x_t, e_t});
 
-  const float *px =
-    reinterpret_cast<const float *>(outputs.get("expanded_x").get_data());
-  const int32_t *pr = reinterpret_cast<const int32_t *>(
-    outputs.get("expanded_row_idx").get_data());
+  auto host_expanded_x = outputs.get("expanded_x") | forch::to_host(backend);
+  const float *px = reinterpret_cast<const float *>(host_expanded_x.get_data());
+  auto         host_expanded_row_idx =
+    outputs.get("expanded_row_idx") | forch::to_host(backend);
+  const int32_t *pr =
+    reinterpret_cast<const int32_t *>(host_expanded_row_idx.get_data());
+  auto host_tokens_cumsum =
+    outputs.get("tokens_cumsum") | forch::to_host(backend);
   const int64_t *pc =
-    reinterpret_cast<const int64_t *>(outputs.get("tokens_cumsum").get_data());
+    reinterpret_cast<const int64_t *>(host_tokens_cumsum.get_data());
   std::cout << "expanded_x markers (row first elem): ";
   for (int i = 0; i < 6; ++i)
     std::cout << static_cast<int>(px[i * 4]) << " ";

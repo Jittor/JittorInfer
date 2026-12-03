@@ -21,7 +21,7 @@ static bool almost_equal(
   return true;
 }
 
-int test_repeat(Backend &backend) {
+int test_repeat(const forch::Device &device, Backend &backend) {
   // input 2x3 repeated along first dim by 2 -> 4x3
   Shape              shape     = {2, 3};
   std::vector<float> data      = {1, 2, 3, 4, 5, 6};
@@ -42,7 +42,14 @@ int test_repeat(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "repeat: compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -61,8 +68,10 @@ int test_repeat(Backend &backend) {
   if (outputs.empty())
     return 3;
 
-  const float *out_ptr = reinterpret_cast<const float *>(
-    outputs.get(std::string("repeat_output")).get_data());
+  auto host_output =
+    outputs.get(std::string("repeat_output")) | forch::to_host(backend);
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   if (outputs.get(std::string("repeat_output")).shape() != out_shape) {
     std::cerr << "repeat: shape mismatch" << std::endl;
@@ -82,8 +91,9 @@ int test_repeat(Backend &backend) {
 }
 
 int main() {
-  auto backend = GEBackend(AscendDevice::from_env());
-  int  r       = test_repeat(backend);
+  auto device  = forch::AscendDevice::from_env();
+  auto backend = GEBackend(device);
+  int  r       = test_repeat(device, backend);
   if (r != 0)
     return r;
   std::cout << "Repeat test passed." << std::endl;

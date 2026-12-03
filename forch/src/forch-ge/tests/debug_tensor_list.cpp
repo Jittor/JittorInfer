@@ -12,7 +12,8 @@
 using namespace forch;
 
 int main() {
-  GEBackend ge_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend ge_impl(device);
   Backend   backend = ge_impl;
 
   // small 2x2 test
@@ -33,7 +34,14 @@ int main() {
 
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -50,8 +58,10 @@ int main() {
   }
 
   try {
-    auto debug_out = outputs.get(std::string("debug.add"));
-    auto final_out = outputs.get(std::string("final.out"));
+    auto debug_out =
+      outputs.get(std::string("debug.add")) | forch::to_host(backend);
+    auto final_out =
+      outputs.get(std::string("final.out")) | forch::to_host(backend);
 
     if (debug_out.shape() != shape) {
       std::cerr << "debug shape mismatch" << std::endl;

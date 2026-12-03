@@ -2,6 +2,7 @@
 #include "forch/exception.hpp"
 #include "graph.hpp"
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -53,9 +54,22 @@ Backend::Graph &Backend::Graph::compile() {
   return *this;
 }
 
-Backend::Graph &Backend::Graph::load() {
-  _impl->load();
+Backend::Graph &Backend::Graph::load(
+  std::shared_ptr<Device::Buffer> input_buffer,
+  std::shared_ptr<Device::Buffer> output_buffer) {
+  _impl->load(std::move(input_buffer), std::move(output_buffer));
   return *this;
+}
+
+Backend::Graph::MemoryRequirements Backend::Graph::memory_requirements() const {
+  return _impl->memory_requirements();
+}
+size_t Backend::Graph::workspace_size() const {
+  const auto memory = memory_requirements();
+  if (memory.input_bytes
+    > std::numeric_limits<size_t>::max() - memory.output_bytes)
+    throw exception("Graph workspace size overflow");
+  return memory.input_bytes + memory.output_bytes;
 }
 
 Backend::Graph::Output Backend::Graph::run(const TensorList &inputs) {
@@ -70,8 +84,16 @@ Tensor ToDevice::operator()(const Tensor &t) const {
   return backend.move_to_device(t);
 }
 
+Tensor ToHost::operator()(const Tensor &t) const {
+  return backend.move_to_host(t);
+}
+
 Tensor Backend::move_to_device(const Tensor &tensor) const {
   return _impl->move_to_device(tensor);
+}
+
+Tensor Backend::move_to_host(const Tensor &tensor) const {
+  return _impl->move_to_host(tensor);
 }
 
 } // namespace forch

@@ -49,8 +49,8 @@ cat > "$CONFIG_DIR/qwen3-4b.json" <<'JSON'
   "model": "/model",
   "engine": {
     "n_context": 8192,
-    "max_num_request": 4,
-    "max_num_batched_tokens": 32,
+    "decode_num_seqs": 4,
+    "prefill_graph_num_tokens": 32,
     "logits_topk": 128,
     "tensor_parallel_size": 1,
     "optimization": {
@@ -59,14 +59,7 @@ cat > "$CONFIG_DIR/qwen3-4b.json" <<'JSON'
       "fuse_attention": true
     }
   },
-  "generation": {
-    "max_new_tokens": 256,
-    "temperature": 1.0,
-    "top_p": 0.9,
-    "top_k": 50,
-    "seed": 42
-  },
-  "server": {
+  "frontend": {
     "served_model_name": "qwen3-4b",
     "host": "0.0.0.0",
     "port": 8000,
@@ -77,7 +70,7 @@ JSON
 ```
 
 按实际位置修改 `MODEL_DIR`；容器通过只读挂载在 `/model` 访问模型。
-`server.host=0.0.0.0` 使容器内服务可经 Docker 端口映射访问。
+`frontend.host=0.0.0.0` 使容器内服务可经 Docker 端口映射访问。
 以下示例只发布到宿主 `127.0.0.1`；需要远程访问时，可将映射中的该地址替换为
 宿主对外提供服务的地址。
 

@@ -32,9 +32,9 @@ int main() {
     auto v = op::create_input({Blocks, P, N * D}, DType::BF16).set_name("v");
     FIA::OptionalInputs extra;
     extra.actual_seq_lengths =
-      op::create_input({B}, DType::INT64, true).set_name("aq");
+      op::create_input({B}, DType::INT64).set_name("aq");
     extra.actual_seq_lengths_kv =
-      op::create_input({B}, DType::INT64, true).set_name("ak");
+      op::create_input({B}, DType::INT64).set_name("ak");
     std::vector<int32_t> table{7, 6, 5, 4, 3, 2, 1, 0};
     extra.block_table =
       op::load_from_vector(std::vector<int32_t>(table), {B, 2});
@@ -90,11 +90,18 @@ int main() {
         q, k, op::create_input({Blocks, P, N * D}, DType::FP16), extra)
         .shape();
     });
-    GEBackend backend(AscendDevice::from_env());
-    auto      graph =
-      backend.build(Graph({out}), {.enable_host_input_indexes = false});
+    auto      device = forch::AscendDevice::from_env();
+    GEBackend backend(device);
+    auto      graph = backend.build(Graph({out}));
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
     std::vector<uint16_t> qd(T * H * D, 0), kd(Blocks * P * N * D, 0),
       vd(kd.size());
     for (int s = 0; s < B; ++s)
@@ -119,7 +126,7 @@ int main() {
                           .set_name("v"),
                         op::load_from_vector(std::vector<int64_t>(aq), {B}).set_name("aq"),
                         op::load_from_vector(std::vector<int64_t>(ak), {B}).set_name("ak")});
-      auto                 tensor = result.get("out");
+      auto                 tensor = result.get("out") | forch::to_host(backend);
       if (tensor.shape() != Shape{T, H, D})
         throw std::runtime_error("runtime shape");
       auto    data  = reinterpret_cast<const uint16_t *>(tensor.get_data());

@@ -34,16 +34,27 @@ Forch is a C++20 tensor abstraction library targeting the Ascend GE (Graph Engin
 
 ## Common Commands
 
-Run these commands from the Forch root after activating the environment described
-in `AGENTS.local.md` (or your deployment's equivalent). The default GE build needs
-the CANN toolkit and `ASCEND_HOME_PATH`; GE execution also needs an allocated NPU.
+Building Forch and ES bindings, and consuming the installed package, require
+CMake 3.18 or newer.
 
-- **Build** — `bash script/build.sh` hardcodes Debug and writes to `build/`.
-  Setting `CMAKE_BUILD_TYPE` in the environment does not override this script.
-  For Release, use `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`, then
-  `cmake --build build -j8` (adjust parallelism to the allocated CPU budget).
-  If generated `es_all` sources unexpectedly rebuild serially, inspect the build
-  first; only clean the affected generated build directory with user approval.
+Follow [README.md's environment and build instructions](README.md#环境配置与构建)
+from the Forch root: activate the `forch` micromamba environment, source
+`$CONDA_PREFIX/Ascend/cann/set_env.sh`, then run `bash script/build-es.sh` and
+`bash script/build.sh`. The README explains the build environment variables and
+their defaults. Apply machine-specific overrides from `AGENTS.local.md` when
+present. The default GE build needs the CANN toolkit and `ASCEND_HOME_PATH`;
+GE execution also needs an allocated NPU.
+
+- **Prebuild GE bindings** — `bash script/build-es.sh [install-prefix]` generates
+  `lib64/libes_all.so` and `include/es_all/` using the active CANN toolkit. The
+  default prefix is `build/es`. Reuse that prefix across Forch builds with the
+  same toolkit. Set `FORCH_ES_BUILD_DIR` and a separate install prefix when
+  switching CANN versions; use a separate Forch CMake build tree as well.
+- **Build** — `bash script/build.sh` hardcodes Debug, writes to `build/`, and
+  consumes `FORCH_ES_ROOT` (defaults to `$PWD/build/es`). For Release, use
+  `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFORCH_ES_ROOT="$PWD/build/es"`,
+  then `cmake --build build -j8` (adjust parallelism to the allocated CPU budget).
+  Configure with `-DFORCH_ENABLE_GE=OFF` to build without prebuilt ES bindings.
 - **Format** — `bash script/format.sh` runs the unversioned `clang-format` from
   `PATH` over `example/`, `include/`, and `src/`. Neither the script nor CI pins
   version 18. Run it for C/C++ changes before pushing: CI formats and pushes an
@@ -100,8 +111,10 @@ The minimal multi-card example is [example/ge-collective.cpp](example/ge-collect
 It sums one value per rank with `all_reduce`; the file starts with its run command.
 
 When this checkout is the `forch/` submodule of JittorInfer, its parent build script
-uses a separate tree: from the parent root, run
-`CMAKE_BUILD_TYPE=Release bash script/build-forch.sh`. It builds and installs into
+uses a separate tree. From the parent root, prebuild ES with
+`bash forch/script/build-es.sh`, then run
+`FORCH_ES_ROOT="$PWD/forch/build/es" CMAKE_BUILD_TYPE=Release bash script/build-forch.sh`.
+It builds and installs into
 `build/forch/` and `build/forch/install/`. From the Forch root, test those binaries
 with `python script/run-test.py --build-dir ../build/forch`. Do not set `BUILD_DIR`
 for the parent scripts: they reuse it for otherwise separate component trees.
@@ -150,7 +163,8 @@ belong in the private `src/utils.hpp`, not the installed public utils header.
 allocation on destruction. An H2D runtime tensor holds a shared pointer to the
 Buffer and a GE view that borrows its address. Declare the Buffer first so the
 view is destroyed first. Tensor copies alias storage. H2D tensors can outlive
-the backend and still be read back and released. GE owns its RunGraph outputs.
+the backend and still be read back and released. Graph IO uses caller-provided
+Device buffers retained by each loaded graph; GE manages activations internally.
 
 Construct one `AscendDevice` per rank and pass copies of its handle to backends.
 Construction initializes ACL and binds the logical device for this process.
@@ -160,9 +174,18 @@ the session and finalizes GE on teardown. Neither GEBackend nor AscendDevice
 resets the device or finalizes ACL. External ACL owners must keep the runtime
 and context alive until the last device allocation has been released.
 
-Use `host_tensor | to_device(backend)` (only `op::Const` is accepted). For D2H,
-provide a host buffer to `device.device_to_host(dst, tensor.get_data(), bytes)`;
-there is no `ToHost`/`to_host` or Backend host-tensor construction API yet.
+Use `host_tensor | to_device(backend)` for Host constants and
+`device_tensor | to_host(backend)` for explicit Host readback.
+`run()` is blocking and returns Device output views; consume or copy them before
+another run reuses their IO buffer. Host readbacks own independent storage.
+OutputBuilder retains GE output descriptors until collection completes. If GE
+returns another address, copy into the reserved output slot before releasing
+those descriptors. Returned tensors borrow staging and do not retain the arena.
+Group shared buffers by execution stage when chaining graphs, avoiding overlap
+with live Device inputs.
+Device inputs must be declared with `op::InputPlacement::Device`; Host inputs
+(default placement) reserve IO slots and use batched H2D. The legacy
+`auto_H2D_copy` flag and GE hostInputIndexes option are no longer used.
 Both raw transfer buffers must hold at least `bytes`, and device pointers must
 belong to the Device. Zero-byte operations accept null pointers.
 
@@ -249,9 +272,16 @@ logical one.
 2. Construct `GEBackend`, wrap the outputs in `forch::Graph(outputs)`, and call
    `backend.build(graph)` → returns a `Backend::Graph`. The overload taking
    `GEBuildOptions` returns `GEBackend::GEGraph`.
-3. `graph.compile()` → `graph.load()` → `graph.run(inputs)`.
+3. `graph.compile()` → `graph.memory_requirements()` → allocate input/output
+   Device buffers separately → `graph.load(input_buffer, output_buffer)` →
+   `graph.run(inputs)`. Input and output offsets each start at zero; slots use
+   32-byte alignment. Zero-byte requirements accept null buffers. Several graphs
+   can share each buffer independently if the caller avoids live-data overlap.
+   Static and hybrid graphs use the same path; GE activation memory is not part
+   of the supplied buffers. There is no external allocator or feature binding.
+   See [ge-shared-workspace.cpp](example/ge-shared-workspace.cpp).
 4. `detail::GEGraphBuilder` in [src/forch-ge/graph.cpp](src/forch-ge/graph.cpp) walks the Forch DAG via Visitor and emits an `EsCGraph` using the C interface in `esb_funcs.h` (`EsCreateGraphBuilder` / `EsCreateGraphInputWithDetails` / `EsConst` / `EsSetGraphOutput` / `EsBuildGraphAndReset`).
-5. `GEBackend::Impl::run_graph` in [src/forch-ge/backend.cpp](src/forch-ge/backend.cpp) converts Forch tensors to runtime tensor handles via `forch_ge_rt_tensor_from_ptr` and submits them to the shim's `forch_ge_session_run`.
+5. `GEBackend::Impl::run_graph` in [src/forch-ge/backend.cpp](src/forch-ge/backend.cpp) converts Forch tensors to runtime tensor handles via `forch_ge_rt_tensor_from_ptr` and submits them to the shim's `forch_ge_session_run_stream`, then synchronizes its stream.
 6. The GE run implementation matches inputs by `Tensor::get_name()`. Input tensors
    must have **unique names** matching the graph's `op::Input` names. Runtime
    tensors can be passed to `run`, but cannot be embedded as graph-building nodes;
@@ -268,13 +298,14 @@ Hugging Face weights use borrowed mmapped safetensors storage: keep the
 for op functions like `EsAdd`, while `libeager_style_graph_builder_base.so` carries
 weak placeholders. Preserve the dependency ordering with `libes_all.so` first to
 avoid "Weak symbol implementation called" errors. `src/forch-ge/CMakeLists.txt`
-links `es_all` before the other CANN libraries and does not directly link
-`eager_style_graph_builder_base`; the latter arrives transitively. Preserve the
-same ordering in `cmake/forchConfig.cmake.in` for installed consumers.
+links the imported ES library before `eager_style_graph_builder_base`. Keep
+`libes_all.so` first in the GE CANN link interface in
+`cmake/forchConfig.cmake.in` as well.
 
 Installed GE consumers must request `find_package(forch REQUIRED COMPONENTS GE)`
-and link `forch::forch-ge`. The package resolves CANN dependencies using the
-consumer's `ASCEND_HOME_PATH` without exposing CANN headers in the public API.
+and link `forch::forch-ge`. The GE component loads its own export file, uses
+the installed copy of `libes_all.so`, and resolves CANN dependencies using
+the consumer's `ASCEND_HOME_PATH`. Its public API uses only Forch types.
 
 ## Code organization conventions
 
@@ -288,3 +319,11 @@ format and capitalization. Inside the shim, report failures with `set_error`
 - `src/{backend-name}/` — backend implementation; one dynamic library per backend.
 - `src/{backend-name}/tests/` — backend tests (mostly AI-generated).
 - `example/` — usage examples, mostly AI-generated. The maintainer's stance: if AI can't produce a working example, the API design is wrong.
+
+Different immutable graphs may be built/compiled concurrently on one backend.
+Build/compile bind the captured ACL context on their worker thread; shared
+weights must remain unchanged and alive until all workers finish. Other graph
+operations and backend initialization/destruction remain serial.
+
+`stream_io`, `device_output`, `shared_workspace` and `parallel_build` cover
+placement, batched transfers, output ownership and multi-graph IO sharing.

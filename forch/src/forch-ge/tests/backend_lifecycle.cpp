@@ -21,14 +21,23 @@ void rejects(auto &&fn) {
     throw std::runtime_error("second/invalid backend accepted");
 }
 
-void run(forch::GEBackend backend, const char *name) {
+void run(
+  const forch::Device &device, forch::GEBackend backend, const char *name) {
   auto input  = forch::op::create_input({2}, forch::DType::FP32).set_name("x");
   auto output = forch::op::softmax(0)(input).set_name("y");
   auto graph  = backend.build(forch::Graph({output}).set_name(name));
   graph.compile();
-  graph.load();
-  auto feed   = forch::op::load_from_vector<float>({0, 0}, {2}).set_name("x");
-  auto result = graph.run({feed}).get("y");
+  {
+    const auto memory       = graph.memory_requirements();
+    auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.input_bytes));
+    auto buffer_output = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.output_bytes));
+    graph.load(buffer_input, buffer_output);
+  }
+  auto feed    = forch::op::load_from_vector<float>({0, 0}, {2}).set_name("x");
+  auto outputs = graph.run({feed});
+  auto result  = outputs.get("y") | forch::to_host(backend);
   if (result.shape() != forch::Shape{2} || result.dtype() != forch::DType::FP32)
     throw std::runtime_error("runtime metadata mismatch");
   std::ostringstream dump;
@@ -55,12 +64,12 @@ int main() {
     rejects([&] { forch::GEBackend backend(device, invalid); });
     {
       forch::GEBackend backend(device, options);
-      run(backend, "lifecycle_before_rejection");
+      run(device, backend, "lifecycle_before_rejection");
       rejects([&] { forch::GEBackend second(device, options); });
       auto different = options;
       different.hccl_timeout += std::chrono::seconds(1);
       rejects([&] { forch::GEBackend second(device, different); });
-      run(backend, "lifecycle_after_rejection");
+      run(device, backend, "lifecycle_after_rejection");
     }
     rejects([&] { forch::GEBackend second(device, options); });
     std::puts("backend lifecycle: PASS");

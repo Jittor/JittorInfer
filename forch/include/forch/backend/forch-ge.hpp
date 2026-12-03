@@ -5,6 +5,7 @@
 #include "forch/graph.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
@@ -12,12 +13,16 @@
 
 namespace forch {
 
+// Different immutable graphs may be built/compiled concurrently on one backend.
+// These calls bind the backend's ACL context to the calling thread. Shared
+// weights must remain alive and unchanged until all compilation workers finish.
+// Same-graph operations, load/run/unload, backend setup and teardown stay
+// serial.
 struct GEBackend : public Backend {
   using Backend::build;
 
   struct GEGraph : public Backend::Graph {
     struct Impl;
-
     explicit GEGraph(std::shared_ptr<Impl> impl);
     Impl       *impl();
     const Impl *impl() const;
@@ -42,10 +47,6 @@ struct GEBackend : public Backend {
       // 常量节点按 graph 级别存储（在线推理默认行为）
       Graph,
     } const_lifecycle = ConstLifecycle::Session;
-
-    // Hybrid GE submodels may renumber inputs without rebasing this global
-    // option. Runtime tensors still describe host/device placement when off.
-    bool enable_host_input_indexes = true;
   };
 
   /**

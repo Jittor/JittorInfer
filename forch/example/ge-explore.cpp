@@ -18,7 +18,8 @@
 using namespace forch;
 
 // Global backend reused across all graphs to avoid repeated init costs.
-Backend backend = GEBackend(AscendDevice::from_env());
+auto    device  = AscendDevice::from_env();
+Backend backend = GEBackend(device);
 
 std::vector<float> create_random_buffer(int size, float range = 0.05f) {
   std::vector<float>                    buffer(size);
@@ -129,8 +130,13 @@ RunStats run_single_batch(
   double compile_s = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - compile_start)
                        .count();
-  auto load_start = std::chrono::steady_clock::now();
-  main_graph.load();
+  auto       load_start              = std::chrono::steady_clock::now();
+  const auto main_graph_memory       = main_graph.memory_requirements();
+  auto       main_graph_buffer_input = std::make_shared<forch::Device::Buffer>(
+    device.allocate(main_graph_memory.input_bytes));
+  auto main_graph_buffer_output = std::make_shared<forch::Device::Buffer>(
+    device.allocate(main_graph_memory.output_bytes));
+  main_graph.load(main_graph_buffer_input, main_graph_buffer_output);
   double load_s =
     std::chrono::duration<double>(std::chrono::steady_clock::now() - load_start)
       .count();
@@ -215,12 +221,18 @@ int main(int argc, char **argv) {
   seed_graph_ir.set_name("ge-explore-seed");
   auto seed_graph = backend.build(seed_graph_ir);
   seed_graph.compile();
-  seed_graph.load();
+  const auto seed_graph_memory       = seed_graph.memory_requirements();
+  auto       seed_graph_buffer_input = std::make_shared<forch::Device::Buffer>(
+    device.allocate(seed_graph_memory.input_bytes));
+  auto seed_graph_buffer_output = std::make_shared<forch::Device::Buffer>(
+    device.allocate(seed_graph_memory.output_bytes));
+  seed_graph.load(seed_graph_buffer_input, seed_graph_buffer_output);
 
   // Main graph: accepts Const (host) and Runtime (device) inputs.
   auto main_data = op::create_input({batch_size, input_dim}, DType::FP32)
                      .set_name("main.data");
-  auto main_skip = op::create_input({batch_size, input_dim}, DType::FP32)
+  auto main_skip = op::create_input(
+    {batch_size, input_dim}, DType::FP32, op::InputPlacement::Device)
                      .set_name("main.skip");
   auto fused_in = op::add(main_data, main_skip).set_name("main.fused_in");
 
@@ -241,8 +253,13 @@ int main(int argc, char **argv) {
   double main_compile_s = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - compile_start)
                             .count();
-  auto load_start = std::chrono::steady_clock::now();
-  main_graph.load();
+  auto       load_start              = std::chrono::steady_clock::now();
+  const auto main_graph_memory       = main_graph.memory_requirements();
+  auto       main_graph_buffer_input = std::make_shared<forch::Device::Buffer>(
+    device.allocate(main_graph_memory.input_bytes));
+  auto main_graph_buffer_output = std::make_shared<forch::Device::Buffer>(
+    device.allocate(main_graph_memory.output_bytes));
+  main_graph.load(main_graph_buffer_input, main_graph_buffer_output);
   double main_load_s =
     std::chrono::duration<double>(std::chrono::steady_clock::now() - load_start)
       .count();

@@ -91,8 +91,10 @@ DEVICES=2,3 python3 script/mpirun-ge.py 2 -- \
 
 `mpirun-ge.py` 的流程：
 
-1. 用 forch 的逻辑生成 rank table，写到 `$TMPDIR/finer-mpirun-<uid>/`，并设置共享的
-   `ASCEND_WORK_PATH`、`FORCH_GE_RANK_TABLE_FILE` 和 `FORCH_GE_DEVICE_ID=0`。
+1. 每次启动都在系统临时目录下创建独立的 `finer-mpirun-<uid>-<随机后缀>/`，
+   用 forch 生成 `rank_table.json`。本次启动的所有 rank 共享该表和同目录下的
+   `ascend_work/`，通过 `FORCH_GE_RANK_TABLE_FILE` 和 `ASCEND_WORK_PATH` 指定。
+   每个 rank 使用 `FORCH_GE_DEVICE_ID=0`。
 2. exec `$OPAL_PREFIX/bin/mpirun`，每个 rank 一个 MPMD 段，各自的
    `ASCEND_RT_VISIBLE_DEVICES` 只含一张卡。信号和退出码由 mpirun 直接处理。
 3. 程序从 MPI 获取 rank 和 world size。

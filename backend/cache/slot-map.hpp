@@ -12,10 +12,12 @@
 /// makes it visible to later prefix lookups.
 
 #include "page-manager/page-manager.hpp"
+#include "prefix-hash.hpp"
 #include "types.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <span>
@@ -46,6 +48,7 @@ inline int64_t ceil_div(int64_t value, int64_t divisor) {
 
 class SlotMap {
 public:
+  using PrefixFilter = std::function<bool(const BlockHash &)>;
   SlotMap(int64_t slots, int64_t capacity, int64_t block_size)
       : slots_(slots), capacity_(capacity), block_(block_size),
         positions_(slots > 0 ? slots : 0, 0) {
@@ -93,8 +96,31 @@ public:
   virtual int64_t padding_capacity() const         = 0;
   /// Attach completed prefix blocks to a free slot and return its cursor.
   /// The last prompt token always stays outside shared storage for logits.
-  virtual int64_t attach_prefix(
-    int64_t slot, std::span<const int64_t> prompt) = 0;
+  /// Non-token ranges are copied for both lookup and subsequent publication.
+  /// Callers must cover every non-token input that affects the cached state.
+  virtual int64_t attach_prefix(int64_t slot, std::span<const int64_t> prompt,
+    const PrefixFilter                    &accept        = {},
+    std::span<const MultimodalContentHash> prefix_ranges = {}) = 0;
+  // A reusable state checkpoint must coincide with a committed KV boundary.
+  virtual std::optional<BlockHash> prefix_hash(int64_t) const {
+    return {};
+  }
+  /// End position and hash of the latest full block completed and published
+  /// during the most recent commit() for this slot, if any.
+  virtual std::optional<std::pair<int64_t, BlockHash>> last_published_block(
+    int64_t) const {
+    return {};
+  }
+  /// Published hash of logical block `block_index` of `slot`, if any.
+  virtual std::optional<BlockHash> block_hash(int64_t, int64_t) const {
+    return {};
+  }
+  virtual PageManager *page_manager() {
+    return nullptr;
+  }
+  virtual const PageManager *page_manager() const {
+    return nullptr;
+  }
   /// Whether this exact per-slot advance fits. Never mutates.
   virtual bool can_fit(const std::vector<int64_t> &counts) const = 0;
   /// Allocate pages for this step; must follow a successful can_fit.
@@ -108,20 +134,41 @@ public:
   /// Row-major INT32 [sequences, table_columns()]; rows beyond the slot
   /// count read dummy block zero.
   virtual std::vector<int32_t> block_table(int64_t sequences) const = 0;
-  virtual KVCacheInfo          info() const                         = 0;
+  /// Row-major INT32 [active_slots.size(), table_columns()] for a compacted
+  /// decode bucket subset.
+  virtual std::vector<int32_t> block_table(
+    std::span<const int64_t> active_slots) const = 0;
+  virtual KVCacheInfo info() const               = 0;
 
   /// Validate one step plan and return its real token count.
-  int64_t check_plan(
-    const std::vector<int64_t> &counts, int64_t tq, PackType pack) const {
+  int64_t check_plan(const std::vector<int64_t> &counts, int64_t tq,
+    PackType pack, std::span<const int64_t> active_slots = {}) const {
     check_counts(counts);
-    if (tq <= 0 || (pack == PackType::SlotOrdered && tq % slots_))
+    const int64_t bucket =
+      active_slots.empty() ? slots_ : static_cast<int64_t>(active_slots.size());
+    if (!active_slots.empty()) {
+      if (pack != PackType::SlotOrdered || bucket <= 0 || bucket > slots_)
+        throw std::invalid_argument("SlotMap: invalid active_slots subset");
+      std::vector<bool> seen(static_cast<size_t>(slots_), false);
+      for (auto sid : active_slots) {
+        check_slot(sid);
+        if (seen[static_cast<size_t>(sid)])
+          throw std::invalid_argument("SlotMap: duplicate slot in subset");
+        seen[static_cast<size_t>(sid)] = true;
+      }
+      for (int64_t sid = 0; sid < slots_; ++sid)
+        if (!seen[static_cast<size_t>(sid)] && counts[static_cast<size_t>(sid)])
+          throw std::invalid_argument(
+            "SlotMap: active slot omitted from subset");
+    }
+    if (tq <= 0 || (pack == PackType::SlotOrdered && tq % bucket))
       throw std::invalid_argument("SlotMap: invalid packing or token budget");
     int64_t total = 0;
     for (size_t sid = 0; sid < counts.size(); ++sid) {
       if (counts[sid] > capacity_ - positions_[sid])
         throw std::out_of_range("SlotMap: slot capacity exceeded");
       if (counts[sid] > tq - total
-        || (pack == PackType::SlotOrdered && counts[sid] > tq / slots_))
+        || (pack == PackType::SlotOrdered && counts[sid] > tq / bucket))
         throw std::out_of_range("SlotMap: token budget exceeded");
       total += counts[sid];
     }
@@ -129,16 +176,26 @@ public:
   }
 
   /// Scatter rows for one step. Compact packs real tokens slot by slot;
-  /// SlotOrdered fixes slot sid at rows [sid*k, (sid+1)*k). Padding rows
-  /// never alias data rows.
-  std::vector<int64_t> write_rows(
-    const std::vector<int64_t> &counts, int64_t tq, PackType pack) const {
-    const auto total = check_plan(counts, tq, pack);
+  /// SlotOrdered fixes batch row i (slot active_slots[i], or i) at
+  /// [i*k, (i+1)*k). Padding rows never alias data rows.
+  std::vector<int64_t> write_rows(const std::vector<int64_t> &counts,
+    int64_t tq, PackType pack,
+    std::span<const int64_t> active_slots = {}) const {
+    const auto total = check_plan(counts, tq, pack, active_slots);
     if (tq - total > padding_capacity())
       throw std::out_of_range("SlotMap: padding budget exceeded");
     std::vector<int64_t> rows;
     rows.reserve(tq);
     int64_t padding = 0;
+    if (pack == PackType::SlotOrdered && !active_slots.empty()) {
+      const auto width = tq / static_cast<int64_t>(active_slots.size());
+      for (auto sid : active_slots)
+        for (int64_t j = 0; j < width; ++j)
+          rows.push_back(j < counts[sid]
+              ? physical_row(sid, positions_[sid] + j)
+              : padding_row(padding++));
+      return rows;
+    }
     for (int64_t sid = 0; sid < slots_; ++sid) {
       const auto width =
         pack == PackType::SlotOrdered ? tq / slots_ : counts[sid];
@@ -220,8 +277,11 @@ public:
   int64_t padding_capacity() const override {
     return std::numeric_limits<int64_t>::max();
   }
-  int64_t attach_prefix(
-    int64_t slot, std::span<const int64_t> prompt) override {
+  int64_t attach_prefix(int64_t slot, std::span<const int64_t> prompt,
+    const PrefixFilter                    &accept        = {},
+    std::span<const MultimodalContentHash> prefix_ranges = {}) override {
+    (void)accept;
+    (void)prefix_ranges;
     check_free(slot, prompt);
     return 0;
   }
@@ -255,6 +315,17 @@ public:
     for (int64_t i = 0; i < slots_ * columns; ++i)
       table[i] = static_cast<int32_t>(i);
     return table;
+  }
+  std::vector<int32_t> block_table(
+    std::span<const int64_t> active_slots) const override {
+    if (static_cast<int64_t>(active_slots.size()) != slots_)
+      throw std::invalid_argument(
+        "DenseSlotMap: subset block table requires paged storage");
+    for (int64_t sid = 0; sid < slots_; ++sid)
+      if (active_slots[static_cast<size_t>(sid)] != sid)
+        throw std::invalid_argument(
+          "DenseSlotMap: subset block table requires paged storage");
+    return block_table(slots_);
   }
   KVCacheInfo info() const override {
     int64_t used = 0;
@@ -313,38 +384,89 @@ public:
     return cfg_.padding_tokens;
   }
 
-  int64_t attach_prefix(
-    int64_t slot, std::span<const int64_t> prompt) override {
+  int64_t attach_prefix(int64_t slot, std::span<const int64_t> prompt,
+    const PrefixFilter                    &accept        = {},
+    std::span<const MultimodalContentHash> prefix_ranges = {}) override {
     check_free(slot, prompt);
     if (!blocks_[slot].empty())
       throw std::logic_error("PagedSlotMap: free slot still holds pages");
     prefix_[slot] = {};
     if (!cfg_.prefix_caching)
       return 0;
+    int64_t end = 0;
+    for (const auto &range : prefix_ranges) {
+      if (range.offset < end || range.length <= 0
+        || range.offset > static_cast<int64_t>(prompt.size())
+        || range.length > static_cast<int64_t>(prompt.size()) - range.offset)
+        throw std::invalid_argument("PagedSlotMap: invalid prefix hash range");
+      end = range.offset + range.length;
+    }
+    // Own the small metadata before acquiring pages; no caller lifetime is
+    // required after attach, including when a GDN filter rolls back the hit.
+    std::vector<MultimodalContentHash> ranges(
+      prefix_ranges.begin(), prefix_ranges.end());
     const auto limit = prompt.empty() ? 0 : (prompt.size() - 1) / block_;
     std::vector<BlockId> found;
-    BlockHash            parent{};
+    BlockHash            parent{}, accepted_parent{};
+    size_t               accepted = 0;
     // Reserve before acquiring references so recording a hit cannot throw.
     found.reserve(limit);
     try {
       for (size_t i = 0; i < limit; ++i) {
-        const auto hash =
-          hash_block(parent, prompt.subspan(i * block_, block_), block_);
-        auto block = manager_->acquire(hash);
+        const auto hash  = hash_prefix_block(parent,
+           prompt.subspan(i * block_, block_), block_, i * block_, ranges);
+        auto       block = manager_->acquire(hash);
         if (!block)
           break;
         found.push_back(*block);
         parent = hash;
+        if (!accept || accept(hash)) {
+          accepted        = found.size();
+          accepted_parent = hash;
+        }
       }
     } catch (...) {
       for (auto it = found.rbegin(); it != found.rend(); ++it)
         manager_->release(*it);
       throw;
     }
+    // A later KV hit is not usable without its matching recurrent checkpoint.
+    while (found.size() > accepted) {
+      manager_->release(found.back());
+      found.pop_back();
+    }
     blocks_[slot]    = std::move(found);
-    prefix_[slot]    = {true, parent, {}};
+    prefix_[slot]    = {true, accepted_parent, {}, std::move(ranges), {}};
     positions_[slot] = static_cast<int64_t>(blocks_[slot].size()) * block_;
     return positions_[slot];
+  }
+
+  std::optional<BlockHash> prefix_hash(int64_t slot) const override {
+    const auto &state = prefix_.at(slot);
+    if (!state.enabled || !positions_.at(slot) || !state.pending.empty())
+      return {};
+    return state.parent;
+  }
+
+  std::optional<std::pair<int64_t, BlockHash>> last_published_block(
+    int64_t slot) const override {
+    return prefix_.at(slot).last_published;
+  }
+
+  std::optional<BlockHash> block_hash(
+    int64_t slot, int64_t block_index) const override {
+    const auto &slot_blocks = blocks_.at(slot);
+    if (block_index < 0
+      || static_cast<size_t>(block_index) >= slot_blocks.size())
+      return {};
+    return manager_->block(slot_blocks[static_cast<size_t>(block_index)]).hash;
+  }
+
+  PageManager *page_manager() override {
+    return manager_.get();
+  }
+  const PageManager *page_manager() const override {
+    return manager_.get();
   }
 
   bool can_fit(const std::vector<int64_t> &counts) const override {
@@ -356,6 +478,8 @@ public:
     if (!within_capacity(counts))
       throw std::out_of_range("PagedSlotMap: slot capacity exceeded");
     const auto needed = needed_pages(counts);
+    if (needed == 0)
+      return;
     if (needed > manager_->free_blocks())
       throw std::logic_error(
         "PagedSlotMap: execute without a successful capacity probe");
@@ -378,13 +502,16 @@ public:
     reserve(counts);
     for (int64_t sid = 0; sid < slots_; ++sid) {
       auto &state = prefix_[sid];
+      state.last_published.reset();
       for (auto token : tokens[sid]) {
         if (state.enabled) {
           state.pending.push_back(token);
           if (state.pending.size() == static_cast<size_t>(block_)) {
-            const auto hash = hash_block(state.parent, state.pending, block_);
+            const auto hash = hash_prefix_block(state.parent, state.pending,
+              block_, positions_[sid] + 1 - block_, state.ranges);
             manager_->publish(blocks_[sid].at(positions_[sid] / block_), hash);
-            state.parent = hash;
+            state.parent         = hash;
+            state.last_published = {positions_[sid] + 1, hash};
             state.pending.clear();
           }
         }
@@ -416,6 +543,21 @@ public:
     for (int64_t sid = 0; sid < slots_; ++sid)
       std::copy(blocks_[sid].begin(), blocks_[sid].end(),
         table.begin() + sid * columns);
+    return table;
+  }
+  std::vector<int32_t> block_table(
+    std::span<const int64_t> active_slots) const override {
+    const auto columns = table_columns();
+    const auto b       = static_cast<int64_t>(active_slots.size());
+    if (b <= 0 || b > slots_)
+      throw std::invalid_argument("PagedSlotMap: invalid active_slots subset");
+    std::vector<int32_t> table(b * columns, 0);
+    for (int64_t i = 0; i < b; ++i) {
+      const auto sid = active_slots[static_cast<size_t>(i)];
+      check_slot(sid);
+      std::copy(
+        blocks_[sid].begin(), blocks_[sid].end(), table.begin() + i * columns);
+    }
     return table;
   }
 
@@ -464,9 +606,11 @@ private:
   }
 
   struct PrefixState {
-    bool                 enabled = false;
-    BlockHash            parent{};
-    std::vector<int64_t> pending;
+    bool                                         enabled = false;
+    BlockHash                                    parent{};
+    std::vector<int64_t>                         pending;
+    std::vector<MultimodalContentHash>           ranges;
+    std::optional<std::pair<int64_t, BlockHash>> last_published;
   };
   SlotMapConfig                     cfg_;
   std::unique_ptr<PageManager>      manager_;

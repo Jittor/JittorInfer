@@ -7,10 +7,12 @@
 
 namespace forch::op {
 
+// Source storage is part of the input contract, independent of the backend.
+enum class InputPlacement { Host, Device };
+
 struct Input : public Base {
-  Input(Shape shape, DType dtype, bool forch_ge_enable_auto_H2D_copy)
-      : _shape(std::move(shape)), _dtype(dtype),
-        _forch_ge_enable_auto_H2D_copy(forch_ge_enable_auto_H2D_copy) {}
+  Input(Shape shape, DType dtype, InputPlacement placement)
+      : _shape(std::move(shape)), _dtype(dtype), _placement(placement) {}
 
   void accept(Visitor *visitor, const Tensor &self) const override {
     visitor->visit(this, self);
@@ -24,26 +26,23 @@ struct Input : public Base {
     return _dtype;
   }
 
-  bool forch_ge_auto_H2D_copy_enabled() const {
-    return _forch_ge_enable_auto_H2D_copy;
+  InputPlacement placement() const {
+    return _placement;
   }
 
 private:
-  Shape _shape;
-  DType _dtype;
-  bool  _forch_ge_enable_auto_H2D_copy;
+  Shape          _shape;
+  DType          _dtype;
+  InputPlacement _placement;
 };
 
-/**
- * @param forch_ge_enable_auto_H2D_copy If true, the input tensor is REQUIRED to
- * be allocated in host memory. GE will then copy it to device memory on‑the‑fly
- * during execution.
- */
+// Host inputs reserve Device staging at load and copy before each run. Device
+// inputs borrow caller-owned Device tensors and reserve no staging (e.g.
+// cache). Runtime placement must match this declaration. Host shapes must be
+// fixed.
 inline Tensor create_input(
-  Shape shape, DType dtype, bool forch_ge_enable_auto_H2D_copy = false) {
-  return {{},
-    std::make_unique<Input>(
-      std::move(shape), dtype, forch_ge_enable_auto_H2D_copy)};
+  Shape shape, DType dtype, InputPlacement placement = InputPlacement::Host) {
+  return {{}, std::make_unique<Input>(std::move(shape), dtype, placement)};
 }
 
 } // namespace forch::op

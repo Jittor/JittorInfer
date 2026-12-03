@@ -27,8 +27,9 @@ static size_t numel(const Shape &shape) {
 }
 
 template <class T>
-static int run_equal_case(Backend &backend, const Shape &shape,
-  std::vector<T> a, std::vector<T> b, const char *case_name) {
+static int run_equal_case(const forch::Device &device, Backend &backend,
+  const Shape &shape, std::vector<T> a, std::vector<T> b,
+  const char *case_name) {
   std::cout << "  [" << case_name << "] ... " << std::flush;
 
   auto in_a = op::create_input(shape, to_dtype<T>())
@@ -47,7 +48,14 @@ static int run_equal_case(Backend &backend, const Shape &shape,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -63,7 +71,8 @@ static int run_equal_case(Backend &backend, const Shape &shape,
   auto in_b_t = op::load_from_vector(std::move(b), shape)
                   .set_name(std::string(case_name) + "_b");
   auto outputs = graph.run({in_a_t, in_b_t});
-  auto out_t   = outputs.get(std::string(case_name) + "_out");
+  auto out_t =
+    outputs.get(std::string(case_name) + "_out") | forch::to_host(backend);
 
   const int8_t *ptr = reinterpret_cast<const int8_t *>(out_t.get_data());
   if (!masks_match(ptr, expected.data(), expected.size())) {
@@ -85,14 +94,15 @@ static int run_equal_case(Backend &backend, const Shape &shape,
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   {
     Shape                shape = {6};
     std::vector<int32_t> a     = {1, 2, 3, 4, 5, 6};
     std::vector<int32_t> b     = {1, 0, 3, 4, 9, 6};
-    int r = run_equal_case(backend, shape, a, b, "equal_int32");
+    int r = run_equal_case(device, backend, shape, a, b, "equal_int32");
     if (r != 0)
       return r;
   }
@@ -100,7 +110,7 @@ int main() {
     Shape              shape = {4};
     std::vector<float> a     = {1.5F, 2.0F, -3.0F, 4.25F};
     std::vector<float> b     = {1.5F, 2.5F, -3.0F, 4.25F};
-    int                r = run_equal_case(backend, shape, a, b, "equal_fp32");
+    int r = run_equal_case(device, backend, shape, a, b, "equal_fp32");
     if (r != 0)
       return r;
   }
@@ -108,7 +118,7 @@ int main() {
     Shape                shape = {2, 3};
     std::vector<int32_t> a     = {0, 1, 2, 3, 4, 5};
     std::vector<int32_t> b     = {5, 4, 3, 2, 1, 0};
-    int                  r = run_equal_case(backend, shape, a, b, "equal_2d");
+    int r = run_equal_case(device, backend, shape, a, b, "equal_2d");
     if (r != 0)
       return r;
   }

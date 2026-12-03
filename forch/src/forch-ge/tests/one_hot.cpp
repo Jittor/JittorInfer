@@ -76,8 +76,9 @@ static std::vector<int32_t> one_hot_reference(
   return out;
 }
 
-static int run_one_hot_case(Backend &backend, std::vector<int32_t> indices,
-  const Shape &indices_shape, int64_t depth, int64_t axis, const char *name) {
+static int run_one_hot_case(const forch::Device &device, Backend &backend,
+  std::vector<int32_t> indices, const Shape &indices_shape, int64_t depth,
+  int64_t axis, const char *name) {
   std::cout << "  [" << name << "] depth=" << depth << " axis=" << axis
             << " ... " << std::flush;
 
@@ -101,7 +102,14 @@ static int run_one_hot_case(Backend &backend, std::vector<int32_t> indices,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << name << ": compile/load failed: " << e.what() << std::endl;
     return 2;
@@ -111,7 +119,8 @@ static int run_one_hot_case(Backend &backend, std::vector<int32_t> indices,
   auto in_tensor = op::load_from_vector(std::move(indices), indices_shape)
                      .set_name(std::string(name) + "_input");
   auto outputs = graph.run({in_tensor});
-  auto out_t   = outputs.get(std::string(name) + "_out");
+  auto out_t =
+    outputs.get(std::string(name) + "_out") | forch::to_host(backend);
 
   const int32_t *ptr = reinterpret_cast<const int32_t *>(out_t.get_data());
   if (!ints_match(ptr, expected.data(), expected.size())) {
@@ -131,27 +140,28 @@ static int run_one_hot_case(Backend &backend, std::vector<int32_t> indices,
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   {
     std::vector<int32_t> indices = {0, 2, 3, 1};
     int                  r       = run_one_hot_case(
-      backend, indices, {4}, /*depth=*/4, /*axis=*/-1, "one_hot_1d");
+      device, backend, indices, {4}, /*depth=*/4, /*axis=*/-1, "one_hot_1d");
     if (r != 0)
       return r;
   }
   {
     std::vector<int32_t> indices = {0, 2, 3, 1};
-    int                  r       = run_one_hot_case(
-      backend, indices, {4}, /*depth=*/4, /*axis=*/0, "one_hot_1d_axis0");
+    int r = run_one_hot_case(device, backend, indices, {4}, /*depth=*/4,
+      /*axis=*/0, "one_hot_1d_axis0");
     if (r != 0)
       return r;
   }
   {
     std::vector<int32_t> indices = {1, 2, 0, 3, 2, 1};
     int                  r       = run_one_hot_case(
-      backend, indices, {2, 3}, /*depth=*/4, /*axis=*/1, "one_hot_2d");
+      device, backend, indices, {2, 3}, /*depth=*/4, /*axis=*/1, "one_hot_2d");
     if (r != 0)
       return r;
   }
@@ -159,7 +169,7 @@ int main() {
     // out-of-range index must not set any bit
     std::vector<int32_t> indices = {0, 7, 2};
     int                  r       = run_one_hot_case(
-      backend, indices, {3}, /*depth=*/4, /*axis=*/-1, "one_hot_oob");
+      device, backend, indices, {3}, /*depth=*/4, /*axis=*/-1, "one_hot_oob");
     if (r != 0)
       return r;
   }

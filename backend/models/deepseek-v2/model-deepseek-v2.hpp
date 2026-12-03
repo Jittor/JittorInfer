@@ -796,7 +796,8 @@ struct DeepseekV2ForCausalLM : public forch::nn::Module {
 
   forch::op::TopKOutputs forward(const ForwardInputs &in,
     const std::vector<DeepseekV2CacheView>           &caches) const {
-    return lm_head->forward(model->forward(in, caches));
+    return lm_head->forward(
+      select_output_hidden(model->forward(in, caches), in.output_indices));
   }
 };
 

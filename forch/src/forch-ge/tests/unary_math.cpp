@@ -54,10 +54,10 @@ using RefFn = float (*)(float);
 
 /// 对单个单输入逐元素算子跑一种 dtype 的 pointwise 用例,
 /// reference 为 <cmath> 独立参考实现。
-static int run_unary_case(Backend &backend, const char *op_name,
-  const std::function<Tensor(const Tensor &)> &build, RefFn reference,
-  const Shape &shape, const std::vector<float> &data, DType dtype,
-  float rel_tol) {
+static int run_unary_case(const forch::Device &device, Backend &backend,
+  const char *op_name, const std::function<Tensor(const Tensor &)> &build,
+  RefFn reference, const Shape &shape, const std::vector<float> &data,
+  DType dtype, float rel_tol) {
   const auto case_name =
     std::string(op_name) + (dtype == DType::FP32 ? "_fp32" : "_bf16");
   const auto input_name  = case_name + "_input";
@@ -82,7 +82,14 @@ static int run_unary_case(Backend &backend, const char *op_name,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -108,7 +115,7 @@ static int run_unary_case(Backend &backend, const char *op_name,
     auto in_tensor =
       op::load_from_vector(std::move(quant_copy), shape).set_name(input_name);
     auto outputs    = graph.run({in_tensor});
-    auto out_tensor = outputs.get(output_name);
+    auto out_tensor = outputs.get(output_name) | forch::to_host(backend);
     if (out_tensor.shape() != shape || out_tensor.dtype() != DType::FP32) {
       std::cerr << case_name << ": runtime shape/dtype mismatch" << std::endl;
       return 4;
@@ -131,7 +138,7 @@ static int run_unary_case(Backend &backend, const char *op_name,
       reinterpret_cast<Buffer>(in_bf16.data()), shape, DType::BF16)
                        .set_name(input_name);
     auto outputs    = graph.run({in_tensor});
-    auto out_tensor = outputs.get(output_name);
+    auto out_tensor = outputs.get(output_name) | forch::to_host(backend);
     if (out_tensor.shape() != shape || out_tensor.dtype() != DType::BF16) {
       std::cerr << case_name << ": runtime shape/dtype mismatch" << std::endl;
       return 4;
@@ -167,7 +174,8 @@ static float ref_rsqrt(float x) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   const Shape shape = {2, 5};
@@ -203,7 +211,7 @@ int main() {
     // 需求:每种算子 fp32 与 bf16 输入各一
     for (auto dtype : {DType::FP32, DType::BF16}) {
       const float tol = dtype == DType::FP32 ? 1e-5F : entry.rel_tol;
-      if (int rc = run_unary_case(backend, entry.name, entry.build,
+      if (int rc = run_unary_case(device, backend, entry.name, entry.build,
             entry.reference, shape, *entry.data, dtype, tol);
           rc != 0) {
         return rc;

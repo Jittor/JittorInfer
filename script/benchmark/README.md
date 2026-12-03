@@ -29,7 +29,7 @@ bash script/benchmark/install-opencompass.sh             # 按 env.local.sh 的 
 
 ## 性能测速
 
-`--prefill`、`--decode`、`--vus` 必填。地址、模型名、tokenizer 用 `env.local.sh`；`--url`、`--tokenizer` 可临时覆盖。`--warmup` 默认 `30s`，`--duration` 默认 `120s`。**需要重启 server** 对齐 `max_num_request` 和上下文长度：
+`--prefill`、`--decode`、`--vus` 必填。地址、模型名、tokenizer 用 `env.local.sh`；`--url`、`--tokenizer` 可临时覆盖。`--warmup` 默认 `30s`，`--duration` 默认 `120s`。**需要重启 server** 对齐 `decode_num_seqs` 和上下文长度：
 
 ```bash
 bash script/benchmark/bench-performance.sh --prefill 32 --decode 96 --vus 4

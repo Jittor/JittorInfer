@@ -14,7 +14,7 @@
 | `models/common/runner.hpp` | 选择执行方案并建图，准备运行时输入，容量检查、执行与提交 | attention 数学、请求抢占策略 |
 | `models/<name>/runner-*.hpp` | 加载权重、建层 cache、声明模型图；特殊设备步骤（如 GDN 槽清零） | 重复实现公共 step 流程 |
 
-`AttentionType` 是并列的执行方案（Eager、DenseFIA、TND、BSND、PagedBSND），由 runner
+`AttentionType` 是并列的执行方案（Eager、DenseFIA、TND、BSND、PagedBSND、TokenBSND），由 runner
 的执行记录传入模型。分派只在本目录发生一次：`full_attention(type, ...)` 和
 `mla_attention(type, ...)`（`attention.hpp`），模型不再各自 switch。
 公共函数只读取 `cache::AttentionInputs`（写入行、mask、长度、块表、块大小），不接触
@@ -60,9 +60,10 @@ softmax 用 FP32，共享相同的 GQA 计算流程，保留模型 dtype 与调�
 |---|---|
 | `attention.hpp` | 分派入口 `full_attention` / `mla_attention` |
 | `attention-options.hpp` | CANN 属性的命名 enum、输入校验、BSND/分页视图 |
-| `flash-attention-full.hpp` | DenseFIA、TND、BSND（`paged` 参数区分连续与分页存储） |
+| `flash-attention-full.hpp` | DenseFIA、TND、TokenBSND、BSND（`paged` 参数区分连续与分页存储） |
 | `flash-attention-mla.hpp` | MLA TND、BSND（dense 统一 scan 长度 workaround 只在此处） |
 | `eager-attention.hpp` | GQA eager 参考 |
 | `eager-attention-gdn-decode.hpp` / `flash-attention-gdn-bsnd.hpp` | GDN FP32 eager 递推 / 原生融合递推 |
+| `flash-attention-gdn-chunk.hpp` | 紧凑变长 GDN prefill；中性尾部 padding 与空槽 state 保留 |
 
 各方案的输入与布局约定见 [KV cache 与 attention](../../../../docs/kv-cache.md)。

@@ -10,6 +10,7 @@
 #include "forch/backend/forch-ge.hpp"
 #include "forch/forch.hpp"
 #include "forch/ops/const.hpp"
+#include "forch/ops/function.hpp"
 #include "forch/ops/input.hpp"
 
 #include <algorithm>
@@ -72,7 +73,8 @@ Expect cpu_reference(
   return out;
 }
 
-int run_case(Backend &backend, int64_t t, int64_t e, int64_t k, bool renorm) {
+int run_case(const forch::Device &device, Backend &backend, int64_t t,
+  int64_t e, int64_t k, bool renorm) {
   auto in = op::create_input({t, e}, DType::FP32).set_name("x");
   auto g  = op::ge::moe_gating_top_k_softmax(k, renorm)(in);
   g.y.set_name("y");
@@ -83,7 +85,14 @@ int run_case(Backend &backend, int64_t t, int64_t e, int64_t k, bool renorm) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &err) {
     std::cerr << "T=" << t << " E=" << e << " K=" << k << " renorm=" << renorm
               << " compile failed: " << err.what() << std::endl;
@@ -93,10 +102,11 @@ int run_case(Backend &backend, int64_t t, int64_t e, int64_t k, bool renorm) {
   auto       x_t =
     op::load_from_vector(std::vector<float>(x), Shape({t, e})).set_name("x");
   auto         outputs = graph.run(TensorList{x_t});
-  const float *py =
-    reinterpret_cast<const float *>(outputs.get("y").get_data());
+  auto         host_y  = outputs.get("y") | forch::to_host(backend);
+  const float *py      = reinterpret_cast<const float *>(host_y.get_data());
+  auto host_expert_idx = outputs.get("expert_idx") | forch::to_host(backend);
   const int32_t *pi =
-    reinterpret_cast<const int32_t *>(outputs.get("expert_idx").get_data());
+    reinterpret_cast<const int32_t *>(host_expert_idx.get_data());
 
   const auto exp     = cpu_reference(x, t, e, k, renorm);
   double     max_abs = 0.0;
@@ -123,12 +133,13 @@ int run_case(Backend &backend, int64_t t, int64_t e, int64_t k, bool renorm) {
 } // namespace
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
   int       fails   = 0;
-  fails += run_case(backend, 4, 8, 3, false);
-  fails += run_case(backend, 4, 8, 3, true);
-  fails += run_case(backend, 5, 8, 8, true); // k == E boundary
+  fails += run_case(device, backend, 4, 8, 3, false);
+  fails += run_case(device, backend, 4, 8, 3, true);
+  fails += run_case(device, backend, 5, 8, 8, true); // k == E boundary
   std::cout << (fails == 0 ? "All MoeGatingTopKSoftmax cases passed."
                            : "MoeGatingTopKSoftmax FAILED")
             << std::endl;

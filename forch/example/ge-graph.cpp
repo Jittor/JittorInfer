@@ -32,7 +32,8 @@ int main() {
   auto X = op::mat_mul()(A, B).set_name("Result.A*B");
   auto Y = op::add(X, C).set_name("Result.A*B+C");
 
-  GEBackend    backend_ge(AscendDevice::from_env());
+  auto         device = AscendDevice::from_env();
+  GEBackend    backend_ge(device);
   forch::Graph graph_ir({Y});
   graph_ir.set_name("example-ge-graph");
   auto ge_graph = backend_ge.build(graph_ir);
@@ -41,7 +42,12 @@ int main() {
   ge_graph.compile();
 
   std::cout << "=== Loading Graph ===" << std::endl;
-  ge_graph.load();
+  const auto ge_graph_memory       = ge_graph.memory_requirements();
+  auto       ge_graph_buffer_input = std::make_shared<forch::Device::Buffer>(
+    device.allocate(ge_graph_memory.input_bytes));
+  auto ge_graph_buffer_output = std::make_shared<forch::Device::Buffer>(
+    device.allocate(ge_graph_memory.output_bytes));
+  ge_graph.load(ge_graph_buffer_input, ge_graph_buffer_output);
 
   // Prepare input data
   std::vector<float> input_b_buffer = {10.0, 20.0, 30.0, 40.0, 50.0, 60.0};
@@ -50,13 +56,14 @@ int main() {
                    .set_name("input.B");
 
   std::cout << "=== Running Graph ===" << std::endl;
-  auto output = ge_graph.run({input_b});
+  auto output      = ge_graph.run({input_b});
+  auto host_output = output[0] | to_host(backend_ge);
 
   std::cout << "Output Y: ";
   output[0].get_op()->dump(std::cout);
   std::cout << std::endl;
 
-  auto *output_data = reinterpret_cast<const float *>(output[0].get_data());
+  auto *output_data = reinterpret_cast<const float *>(host_output.get_data());
   for (size_t i = 0; i < n * k; ++i) {
     std::cout << output_data[i] << " ";
   }

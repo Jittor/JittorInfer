@@ -75,9 +75,9 @@ static std::vector<float> reduce_reference(const std::vector<float> &data,
   return out;
 }
 
-static int run_reduce_sum_case(Backend &backend, const Shape &shape,
-  std::vector<float> data, std::vector<int64_t> axes, bool keep_dims,
-  const char *case_name) {
+static int run_reduce_sum_case(const forch::Device &device, Backend &backend,
+  const Shape &shape, std::vector<float> data, std::vector<int64_t> axes,
+  bool keep_dims, const char *case_name) {
   std::cout << "  [" << case_name << "] reduce_sum axes={";
   for (size_t i = 0; i < axes.size(); ++i) {
     std::cout << (i > 0 ? "," : "") << axes[i];
@@ -100,7 +100,14 @@ static int run_reduce_sum_case(Backend &backend, const Shape &shape,
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << case_name << ": compile/load failed: " << e.what()
               << std::endl;
@@ -110,8 +117,9 @@ static int run_reduce_sum_case(Backend &backend, const Shape &shape,
   auto expected  = reduce_reference(data, shape, axes_n, keep_dims);
   auto in_tensor = op::load_from_vector(std::move(data), shape)
                      .set_name(std::string(case_name) + "_input");
-  auto outputs    = graph.run({in_tensor});
-  auto out_tensor = outputs.get(std::string(case_name) + "_out");
+  auto outputs = graph.run({in_tensor});
+  auto out_tensor =
+    outputs.get(std::string(case_name) + "_out") | forch::to_host(backend);
 
   if (out_tensor.shape() != out.shape()) {
     std::cerr << case_name << ": shape mismatch at runtime";
@@ -143,14 +151,15 @@ static int run_reduce_sum_case(Backend &backend, const Shape &shape,
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   {
     Shape              shape = {2, 3};
     std::vector<float> data  = {1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
     int                r     = run_reduce_sum_case(
-      backend, shape, data, {1}, false, "reduce_sum_2d_dim1");
+      device, backend, shape, data, {1}, false, "reduce_sum_2d_dim1");
     if (r != 0)
       return r;
   }
@@ -158,7 +167,7 @@ int main() {
     Shape              shape = {2, 3};
     std::vector<float> data  = {1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
     int                r     = run_reduce_sum_case(
-      backend, shape, data, {1}, true, "reduce_sum_2d_dim1_keepdims");
+      device, backend, shape, data, {1}, true, "reduce_sum_2d_dim1_keepdims");
     if (r != 0)
       return r;
   }
@@ -166,7 +175,7 @@ int main() {
     Shape              shape = {2, 3};
     std::vector<float> data  = {1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
     int                r     = run_reduce_sum_case(
-      backend, shape, data, {0}, false, "reduce_sum_2d_dim0");
+      device, backend, shape, data, {0}, false, "reduce_sum_2d_dim0");
     if (r != 0)
       return r;
   }
@@ -175,7 +184,7 @@ int main() {
     std::vector<float> data  = {1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
     // negative axis behaves like dim=1
     int r = run_reduce_sum_case(
-      backend, shape, data, {-1}, false, "reduce_sum_neg_dim");
+      device, backend, shape, data, {-1}, false, "reduce_sum_neg_dim");
     if (r != 0)
       return r;
   }
@@ -186,7 +195,7 @@ int main() {
       data[i] = static_cast<float>(i) - 10.0F;
     }
     int r = run_reduce_sum_case(
-      backend, shape, data, {0, 2}, true, "reduce_sum_3d_multi_axis");
+      device, backend, shape, data, {0, 2}, true, "reduce_sum_3d_multi_axis");
     if (r != 0)
       return r;
   }

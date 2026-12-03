@@ -52,7 +52,8 @@ struct LinearLoader : public nn::Loader {
   }
 };
 
-int test_linear_batched_high_rank(Backend &backend) {
+int test_linear_batched_high_rank(
+  const forch::Device &device, Backend &backend) {
   // input shape: [B0, B1, B2, T, C] where batch dims count is 3 (> 2)
   const Shape input_shape  = {2, 2, 2, 3, 4};
   const Shape output_shape = {2, 2, 2, 3, 3};
@@ -91,7 +92,14 @@ int test_linear_batched_high_rank(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::cerr << "linear high-rank: compile/load failed: " << e.what()
               << std::endl;
@@ -105,7 +113,8 @@ int test_linear_batched_high_rank(Backend &backend) {
     return 3;
   }
 
-  auto out_tensor = outputs.get(std::string("output"));
+  auto out_tensor =
+    outputs.get(std::string("output")) | forch::to_host(backend);
   if (out_tensor.shape() != output_shape) {
     std::cerr << "linear high-rank: runtime output shape mismatch" << std::endl;
     return 4;
@@ -128,10 +137,11 @@ int test_linear_batched_high_rank(Backend &backend) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
-  const int r = test_linear_batched_high_rank(backend);
+  const int r = test_linear_batched_high_rank(device, backend);
   if (r != 0) {
     return r;
   }

@@ -9,7 +9,7 @@
 # --warmup 默认 30s，--duration 默认 120s。
 # 指标看工具表格：decode 看 Throughput (tokens/sec)；prefill 看 TTFT (avg)，除以 prompt 长度得 tok/s。
 # 前提：server 已启动；inference-benchmarker 已装（没有先跑同目录 install-inference-benchmarker.sh）。
-# decode 并发高于 server 的 max_num_request、或 prefill 长于 n_context 时，需要先重启 server。
+# decode 并发高于 server 的 decode_num_seqs、或 prefill 长于 n_context 时，需要先重启 server。
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"

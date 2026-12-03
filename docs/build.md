@@ -7,7 +7,7 @@
 ## 构建前提
 
 - 后端目标平台为 aarch64 Linux / Ascend；构建需要 CANN Toolkit、匹配芯片的算子包、
-  C++20 编译器和 CMake。执行模型和算子还需要已分配的 NPU。
+  C++20 编译器和 CMake 3.18 或更新版本。执行模型和算子还需要已分配的 NPU。
 - 后端即使单卡也依赖 MPI 开发库。构建和运行应加载同一套 MPI，
   当前 HMPI 启动流程见 [HMPI 指南](hmpi.md)。
 - Rust 前端工具链以 `rust-frontend/rust-toolchain.toml` 为准。首次构建可能需要联网
@@ -33,13 +33,24 @@ CMAKE_BUILD_TYPE=Release bash script/build-backend.sh
 
 前端构建前还必须设置下节说明的 `PROTOC_INCLUDE`。
 第三方库和 Forch 会先安装头文件、库，供后端配置阶段消费。
-默认产物分别在 `build/third_party/`、`build/forch/`、`build/backend/`；
+默认产物分别在 `build/third_party/`、`build/es/`、`build/forch/`、`build/backend/`；
 前端可执行文件在 `rust-frontend/target/release/`。
 
-`CMAKE_BUILD_TYPE` 默认 `Debug`；`NPROC` 默认 `nproc`，应按已分配的 CPU 数调整。
+`CMAKE_BUILD_TYPE` 默认 `Debug`；`NPROC` 默认 `nproc`，应按已分配的 CPU 数调整
+第三方库、ES、Forch 和后端的编译并行数。
 `BUILD_DIR` 是共同构建根目录，不是某个组件的输出目录；三个阶段必须使用相同根目录。
 启动脚本仍使用默认相对路径，调整构建目录时要同时检查启动方式。
 不同 worktree 不应复用同一个 CMake 构建目录，也不要为省事改动另一个 worktree 的子模块。
+
+### ES 绑定缓存
+
+`${BUILD_DIR}/es/installed` 不存在时，`script/build-forch.sh` 会配置 `forch/cmake/es`
+（构建目录为 `${BUILD_DIR}/es-build`），编译 `build_es_all` 目标，将绑定安装到
+`${BUILD_DIR}/es` 并创建该标记文件；标记存在时跳过整个 ES 阶段，仅重新配置、编译并安装
+Forch。ES 与 Forch 均使用 `CMAKE_BUILD_TYPE` 和 `NPROC`。脚本直接赋值 `FORCH_ES_ROOT`
+与 `FORCH_ES_BUILD_DIR`，外部环境变量覆盖无效。在同一 CANN 工具链下重跑 ES 阶段可删除
+`${BUILD_DIR}/es/installed`；切换 CANN 版本时必须改用新的 `BUILD_DIR`，标记文件不会校验
+工具链版本或已安装产物。
 
 ## 三种 protobuf
 

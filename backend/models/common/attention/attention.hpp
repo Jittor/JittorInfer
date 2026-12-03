@@ -30,6 +30,8 @@ inline forch::Tensor full_attention(cache::AttentionType type,
     return flash_attention_full_dense(in, q, k, v, scale);
   case AttentionType::TND:
     return flash_attention_full_tnd(in, q, k, v, scale);
+  case AttentionType::TokenBSND:
+    return flash_attention_full_token_bsnd(in, q, k, v, scale);
   case AttentionType::BSND:
     return flash_attention_full_bsnd(in, q, k, v, scale, false);
   case AttentionType::PagedBSND:

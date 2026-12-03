@@ -52,35 +52,105 @@ int main() {
       auto       qd  = op::create_input({3, 4, 128}, DType::BF16);
       const auto decode_type =
         paged ? AttentionType::PagedBSND : AttentionType::BSND;
-      for (auto type :
-        {AttentionType::Eager, AttentionType::DenseFIA, AttentionType::TND})
+      for (auto type : {AttentionType::Eager, AttentionType::DenseFIA,
+             AttentionType::TND, AttentionType::TokenBSND})
         require(full_attention(type, in, q, k, k, .1f).shape() == q.shape(),
           "full attention output is token-major");
       require(
         full_attention(decode_type, dec, qd, k, k, .1f).shape() == qd.shape(),
         "decode output is token-major");
-      auto *tnd = fia(full_attention(AttentionType::TND, in, q, k, k, .1f));
+      auto  tnd_out = full_attention(AttentionType::TND, in, q, k, k, .1f);
+      auto *tnd     = fia(tnd_out);
       require(tnd
           && tnd->options.sparse_mode
             == int64_t(AttentionMaskMode::RightAlignedCausal)
           && tnd->options.input_layout
             == op::FusedInferAttention::InputLayout::TND
+          && tnd->options.inner_precise == int64_t(AttentionPrecision::Default)
           && tnd->options.block_size == 128,
-        "TND binds its layout, causal mode and block size");
-      auto *bsnd = fia(full_attention(decode_type, dec, qd, k, k, .1f));
+        "TND binds its layout, causal mode, precision and block size");
+      auto  q_fp16   = op::create_input({9, 4, 128}, DType::FP16);
+      auto  k_fp16   = op::create_input({rows, 2, 128}, DType::FP16);
+      auto *tnd_fp16 = fia(
+        full_attention(AttentionType::TND, in, q_fp16, k_fp16, k_fp16, .1f));
+      require(tnd_fp16
+          && tnd_fp16->options.inner_precise
+            == int64_t(AttentionPrecision::HighPrecision),
+        "FP16 TND keeps high-precision mode");
+      auto  q_d256   = op::create_input({9, 4, 256}, DType::BF16);
+      auto  k_d256   = op::create_input({rows, 2, 256}, DType::BF16);
+      auto *tnd_d256 = fia(
+        full_attention(AttentionType::TND, in, q_d256, k_d256, k_d256, .1f));
+      require(tnd_d256
+          && tnd_d256->options.inner_precise
+            == int64_t(AttentionPrecision::Default),
+        "BF16 D=256 TND uses default SplitFuse precision");
+      auto token_out =
+        full_attention(AttentionType::TokenBSND, in, q, k, k, .1f);
+      auto *token = fia(token_out);
+      require(token
+          && token_out.get_inputs()[0].get_inputs()[0].shape()
+            == Shape{9, 1, 4, 128}
+          && token->options.block_size == 128
+          && !token->has_optional(
+            op::FusedInferAttention::OptionalInput::AttenMask),
+        "TokenBSND uses one batch per query and no attention mask");
+      auto  bsnd_out = full_attention(decode_type, dec, qd, k, k, .1f);
+      auto *bsnd     = fia(bsnd_out);
       require(bsnd && bsnd->options.block_size == (paged ? 128 : 0),
         "only paged BSND addresses blocks");
       require(
         !dec.decode_mask, "single-query decode needs no per-query chunk mask");
-      require(meta.inputs(9).decode_mask->shape()
-          == Shape{3, 1, 3, map->slot_stride()},
-        "multi-query slot chunks declare a causal mask");
+      if (paged) {
+        require(!in.decode_mask,
+          "paged multi-query causal chunks omit the explicit decode mask");
+        auto  verify_out = full_attention(decode_type, in, q, k, k, .1f);
+        auto *verify     = fia(verify_out);
+        require(verify
+            && verify->options.sparse_mode
+              == int64_t(AttentionMaskMode::RightAlignedCausal)
+            && verify->options.inner_precise
+              == int64_t(AttentionPrecision::Default)
+            && verify->options.block_size == 128
+            && verify->has_optional(
+              op::FusedInferAttention::OptionalInput::AttenMask),
+          "paged multi-query BSND binds RightAlignedCausal and causal_mask");
+        auto *verify_fp16 =
+          fia(full_attention(decode_type, in, q_fp16, k_fp16, k_fp16, .1f));
+        require(verify_fp16
+            && verify_fp16->options.inner_precise
+              == int64_t(AttentionPrecision::HighPrecision),
+          "FP16 paged multi-query BSND keeps high-precision mode");
+        // Explicit mask (e.g. DraftKVRing sliding window) still selects
+        // Explicit mode even without causal_mask.
+        auto explicit_in = in;
+        explicit_in.causal_mask.reset();
+        explicit_in.decode_mask =
+          op::create_input({3, 1, 3, map->slot_stride()}, DType::INT8);
+        auto *explicit_fia =
+          fia(full_attention(decode_type, explicit_in, q, k, k, .1f));
+        require(explicit_fia
+            && explicit_fia->options.sparse_mode
+              == int64_t(AttentionMaskMode::Explicit)
+            && explicit_fia->options.inner_precise
+              == int64_t(AttentionPrecision::HighPerformance),
+          "explicit decode_mask overrides RightAlignedCausal on paged BSND");
+      } else {
+        require(meta.inputs(9).decode_mask->shape()
+            == Shape{3, 1, 3, map->slot_stride()},
+          "dense multi-query slot chunks declare a causal mask");
+      }
       auto missing = in;
       missing.query_lengths.reset();
       rejects([&] { flash_attention_full_tnd(missing, q, k, k, .1f); });
       missing = in;
       missing.decode_mask.reset();
+      if (paged)
+        missing.causal_mask.reset();
       rejects([&] { flash_attention_full_bsnd(missing, q, k, k, .1f, paged); });
+      missing = in;
+      missing.token_kv_lengths.reset();
+      rejects([&] { flash_attention_full_token_bsnd(missing, q, k, k, .1f); });
       missing = in;
       missing.fia_mask.reset();
       rejects([&] { flash_attention_full_dense(missing, q, k, k, .1f); });
@@ -96,10 +166,11 @@ int main() {
       cache::AttentionMetadata mla_meta(*map, cache::AttentionVariant::MLA);
       auto                     mq = op::create_input({3, 16, 512}, DType::BF16);
       auto                     qr = op::create_input({3, 16, 64}, DType::BF16);
-      auto  latent = op::create_input({rows, 1, 512}, DType::BF16);
-      auto  kr     = op::create_input({rows, 1, 64}, DType::BF16);
-      auto  mi     = mla_meta.inputs(3);
-      auto *mla = fia(mla_attention(decode_type, mi, mq, qr, latent, kr, .1f));
+      auto  latent  = op::create_input({rows, 1, 512}, DType::BF16);
+      auto  kr      = op::create_input({rows, 1, 64}, DType::BF16);
+      auto  mi      = mla_meta.inputs(3);
+      auto  mla_out = mla_attention(decode_type, mi, mq, qr, latent, kr, .1f);
+      auto *mla     = fia(mla_out);
       require(mla && mla->options.decode_mla == !paged,
         "only dense MLA decode uses the uniform-scan workaround");
       rejects([&] {

@@ -4,6 +4,7 @@
 #include "../types.hpp"
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <set>
@@ -20,6 +21,16 @@ using BlockId = int32_t;
 // Opaque 256-bit content digest supplied by the caller. It must cover the
 // parent digest, block tokens and cache namespace; zero is a valid digest.
 using BlockHash = std::array<uint64_t, 4>;
+
+struct BlockHashDigest {
+  size_t operator()(const BlockHash &hash) const noexcept {
+    size_t seed = 0;
+    for (auto word : hash)
+      seed ^= std::hash<uint64_t>{}(word) + size_t(0x9e3779b9) + (seed << 6)
+        + (seed >> 2);
+    return seed;
+  }
+};
 
 // Fixed little-endian encoding keeps identities independent of host byte order
 // and distinguishes token boundaries. Each manager belongs to one model pool;
@@ -59,6 +70,8 @@ struct PagedBlock {
 // Operations are serialized by the runner, not internally synchronized.
 class PageManager {
 public:
+  using EvictionCallback = std::function<void(const BlockHash &)>;
+
   explicit PageManager(int64_t num_blocks) : free_count_(num_blocks) {
     if (num_blocks < 0 || num_blocks >= std::numeric_limits<BlockId>::max())
       throw std::invalid_argument("PageManager: invalid block count");
@@ -83,6 +96,12 @@ public:
   int64_t used_blocks() const {
     return num_blocks() - free_count_;
   }
+  uint64_t evictions() const {
+    return evictions_;
+  }
+  void set_eviction_callback(EvictionCallback cb) {
+    eviction_cb_ = std::move(cb);
+  }
   const PagedBlock &block(BlockId id) const {
     return checked(id);
   }
@@ -98,17 +117,50 @@ public:
       id = select_victim();
     }
     --free_count_;
-    auto &entry = blocks_[id];
+    auto                    &entry = blocks_[id];
+    std::optional<BlockHash> evicted_hash;
     if (entry.hash) {
+      ++evictions_;
       on_evict(id);
       auto it = cached_.find(*entry.hash);
       it->second.erase(id);
-      if (it->second.empty())
+      if (it->second.empty()) {
+        evicted_hash = *entry.hash;
         cached_.erase(it);
+      }
       entry.hash.reset();
     }
     entry.ref_count = 1;
+    if (evicted_hash && eviction_cb_)
+      eviction_cb_(*evicted_hash);
     return id;
+  }
+
+  // Move any unreferenced cached copies of `hash` onto `unused_` so subsequent
+  // allocations reclaim dead/orphaned blocks before evicting live entries.
+  // Never touches referenced blocks, never changes free_count_, and never fires
+  // eviction_cb_.
+  int64_t discard_unreferenced(const BlockHash &hash) {
+    auto it = cached_.find(hash);
+    if (it == cached_.end())
+      return 0;
+    int64_t discarded = 0;
+    for (auto id_it = it->second.begin(); id_it != it->second.end();) {
+      const BlockId id    = *id_it;
+      auto         &entry = blocks_[id];
+      if (entry.ref_count == 0) {
+        on_evict(id);
+        entry.hash.reset();
+        unused_.push_back(id);
+        id_it = it->second.erase(id_it);
+        ++discarded;
+      } else {
+        ++id_it;
+      }
+    }
+    if (it->second.empty())
+      cached_.erase(it);
+    return discarded;
   }
 
   // Capacity and result storage are checked before consuming any free blocks.
@@ -222,20 +274,13 @@ private:
       static_cast<const PageManager &>(*this).checked(id));
   }
 
-  struct HashDigest {
-    size_t operator()(const BlockHash &hash) const noexcept {
-      size_t seed = 0;
-      for (auto word : hash)
-        seed ^= std::hash<uint64_t>{}(word) + size_t(0x9e3779b9) + (seed << 6)
-          + (seed >> 2);
-      return seed;
-    }
-  };
   // Ordered IDs make duplicate-content selection deterministic across K/V.
-  std::unordered_map<BlockHash, std::set<BlockId>, HashDigest> cached_;
-  std::vector<PagedBlock>                                      blocks_;
-  std::vector<BlockId>                                         unused_;
-  int64_t                                                      free_count_;
+  std::unordered_map<BlockHash, std::set<BlockId>, BlockHashDigest> cached_;
+  std::vector<PagedBlock>                                           blocks_;
+  std::vector<BlockId>                                              unused_;
+  int64_t                                                           free_count_;
+  uint64_t         evictions_ = 0;
+  EvictionCallback eviction_cb_;
 };
 
 } // namespace cache

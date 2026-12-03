@@ -1,5 +1,6 @@
 #include "../models/deepseek-v2/model-deepseek-v2.hpp"
 #include "../models/llama/model-llama.hpp"
+#include "../models/qwen3.5/model-qwen3.5.hpp"
 #include <forch/ops/input.hpp>
 #include <iostream>
 #include <map>
@@ -119,6 +120,59 @@ void llama_test() {
       require(model.lm_head->local_out_features() == 32 / size,
         "Llama vocabulary must be sharded");
     }
+}
+
+void qwen35_attention_test() {
+  using namespace models::qwen35;
+  const Qwen35Config config(
+    nlohmann::json{{"model_type", "qwen3_5_text"}, {"hidden_size", 16},
+      {"head_dim", 2}, {"num_attention_heads", 8}, {"num_key_value_heads", 2},
+      {"attn_output_gate", true}, {"attention_bias", true},
+      {"linear_num_key_heads", 2}, {"linear_num_value_heads", 2},
+      {"linear_key_head_dim", 2}, {"linear_value_head_dim", 2},
+      {"linear_conv_kernel_dim", 4}, {"intermediate_size", 32},
+      {"num_hidden_layers", 1}, {"layer_types", {"full_attention"}},
+      {"rms_norm_eps", 1e-6}, {"rope_parameters", {{"rope_theta", 10000.0}}}});
+  const auto dtype = DType::BF16;
+  Weights    weights;
+  weights.add("a.q_proj.weight", {32, 16}, dtype);
+  weights.add("a.q_proj.bias", {32}, dtype);
+  for (const std::string proj : {"a.k_proj", "a.v_proj"}) {
+    weights.add(proj + ".weight", {4, 16}, dtype);
+    weights.add(proj + ".bias", {4}, dtype);
+  }
+  weights.add("a.o_proj.weight", {16, 16}, dtype);
+  weights.add("a.o_proj.bias", {16}, dtype);
+  weights.add("a.q_norm.weight", {2}, dtype);
+  weights.add("a.k_norm.weight", {2}, dtype);
+
+  for (int rank = 0; rank < 4; ++rank) {
+    engine::EngineConfig ec;
+    ec.tp = ProcessGroup(rank, 4);
+    Qwen35Attention attention(config, ec);
+    attention.load(&weights, "a");
+    auto [q, k, v] =
+      attention.qkv_proj.forward(op::create_input({3, 16}, dtype));
+    require(q.shape() == Shape{3, 8} && k.shape() == Shape{3, 2}
+        && v.shape() == Shape{3, 2},
+      "Qwen3.5 gated Q/KV projections have incorrect local widths");
+    slice_matches(q.get_inputs()[0].get_inputs()[1],
+      weights.tensors.at("a.q_proj.weight"), 0, rank * 8);
+    slice_matches(k.get_inputs()[0].get_inputs()[1],
+      weights.tensors.at("a.k_proj.weight"), 0, rank / 2 * 2);
+    slice_matches(v.get_inputs()[0].get_inputs()[1],
+      weights.tensors.at("a.v_proj.weight"), 0, rank / 2 * 2);
+
+    const auto &bias = q.get_inputs()[1];
+    const auto *local =
+      dynamic_cast<const op::Const *>(bias.get_op())->buffer();
+    const auto *full = dynamic_cast<const op::Const *>(
+      weights.tensors.at("a.q_proj.bias").get_op())
+                         ->buffer();
+    const auto width = nn::WeightShard::element_size(dtype);
+    require(std::memcmp(local, full + rank * 8 * width, 8 * width) == 0,
+      "Qwen3.5 query and gate biases must shard together");
+  }
 }
 
 void deepseek_test() {
@@ -253,8 +307,9 @@ int main() {
   try {
     lm_head_test();
     llama_test();
+    qwen35_attention_test();
     deepseek_test();
-    std::cout << "PASS Llama/DeepSeek TP shards and collectives\n";
+    std::cout << "PASS Llama/Qwen3.5/DeepSeek TP shards and collectives\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

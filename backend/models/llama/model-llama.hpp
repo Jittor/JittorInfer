@@ -9,6 +9,7 @@
 #include "../common/mlp.hpp"
 #include "../common/moe.hpp"
 #include "../common/norm.hpp"
+#include "../common/qkv-parallel-linear.hpp"
 #include "../common/rope.hpp"
 #include "config-llama.hpp"
 
@@ -144,7 +145,7 @@ struct LlamaAttention : public forch::nn::Module {
   bool    is_causal = true;
   bool    fuse_rope = false;
 
-  forch::nn::QKVParallelLinear  qkv_proj;
+  QKVParallelLinear             qkv_proj;
   forch::nn::RowParallelLinear *o_proj;
 
   LlamaAttention(
@@ -312,7 +313,8 @@ struct LlamaForCausalLM : public forch::nn::Module {
 
   forch::op::TopKOutputs forward(const ForwardInputs &in,
     const std::vector<FullAttentionCache *>          &caches) const {
-    return lm_head->forward(model->forward(in, caches));
+    return lm_head->forward(
+      select_output_hidden(model->forward(in, caches), in.output_indices));
   }
 };
 

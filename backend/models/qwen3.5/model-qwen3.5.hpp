@@ -32,8 +32,8 @@
 // 建图后经 append_write_back 注册为具名图输出，执行期的原地写入才会
 // 发生；调用方无须消费这些输出，仅需注册。
 //
-// 权重命名对齐 HF checkpoint（model.language_model.*）；vision/mtp 键
-// 不注册即跳过。各 GDNCache 的 name 必须逐层唯一（占位符按名匹配）。
+// 权重命名对齐 HF checkpoint（model.language_model.*）；视觉塔由 runner
+// 单独加载，mtp 不注册即跳过。各 GDNCache 的 name 必须逐层唯一。
 
 #include "../../cache/full-attention.hpp"
 #include "../../cache/gdn.hpp"
@@ -41,14 +41,19 @@
 #include "../common/attention/attention.hpp"
 #include "../common/attention/eager-attention-gdn-decode.hpp"
 #include "../common/attention/flash-attention-gdn-bsnd.hpp"
+#include "../common/attention/flash-attention-gdn-chunk.hpp"
 #include "../common/runner.hpp"
 
 #include "../common/lm-head.hpp"
 #include "../common/mlp.hpp"
 #include "../common/moe.hpp"
 #include "../common/norm.hpp"
+#include "../common/qkv-parallel-linear.hpp"
 #include "../common/rope.hpp"
 #include "config-qwen3.5.hpp"
+#include <forch/ops/equal.hpp>
+#include <forch/ops/select.hpp>
+#include <numeric>
 
 #include <algorithm>
 #include <cmath>
@@ -143,8 +148,9 @@ struct RMSNormGated : public forch::nn::Module {
 // ── partial RoPE 表：inv_freq[rotary_dim/2]，cos/sin [T, rotary_dim] ────
 // 纯文本下 mrope 三行位置相同，交错合成退化为标准 partial rope，无需 3D。
 struct Qwen35RotaryEmbedding : public forch::nn::Module {
-  forch::Tensor inv_freq;
-  int64_t       rotary_dim;
+  forch::Tensor              inv_freq;
+  int64_t                    rotary_dim;
+  std::vector<forch::Tensor> axis_freqs;
 
   static forch::Tensor compute_inv_freq(float theta, int64_t rotary_dim) {
     auto               half = static_cast<size_t>(rotary_dim / 2);
@@ -159,7 +165,50 @@ struct Qwen35RotaryEmbedding : public forch::nn::Module {
 
   Qwen35RotaryEmbedding(const Qwen35Config &config)
       : inv_freq(compute_inv_freq(config.rope_theta, config.rotary_dim)),
-        rotary_dim(config.rotary_dim) {}
+        rotary_dim(config.rotary_dim) {
+    if (!config.multimodal)
+      return;
+    const auto &section = config.mrope_section;
+    if (rotary_dim <= 0 || rotary_dim % 2 || section.size() != 3
+      || std::any_of(
+        section.begin(), section.end(), [](auto n) { return n <= 0; })
+      || std::accumulate(section.begin(), section.end(), int64_t{0})
+        != rotary_dim / 2
+      || 3 * section[1] - 2 >= rotary_dim / 2
+      || 3 * section[2] - 1 >= rotary_dim / 2)
+      throw std::invalid_argument(
+        "qwen3.5: invalid interleaved MRoPE sections");
+    for (int axis = 0; axis < 3; ++axis) {
+      std::vector<float> freq(rotary_dim / 2);
+      for (int64_t i = 0; i < rotary_dim / 2; ++i) {
+        int owner = (i % 3 == 1 && i < 3 * section[1]) ? 1
+          : (i % 3 == 2 && i < 3 * section[2])         ? 2
+                                                       : 0;
+        if (owner == axis)
+          freq[i] =
+            1.0F / std::pow(config.rope_theta, float(2 * i) / rotary_dim);
+      }
+      axis_freqs.push_back(
+        forch::op::load_from_vector(std::move(freq), {1, rotary_dim / 2}));
+    }
+  }
+
+  std::pair<forch::Tensor, forch::Tensor> multimodal_forward(
+    int64_t rows) const {
+    std::vector<forch::Tensor> parts;
+    for (int axis = 0; axis < 3; ++axis) {
+      auto positions = forch::op::create_input({rows}, forch::DType::INT64)
+                         .set_name("mrope_" + std::to_string(axis));
+      auto part = forch::op::mat_mul()(positions
+          | forch::op::cast(forch::DType::FP32) | forch::op::reshape({rows, 1}),
+        axis_freqs.at(axis));
+      parts.push_back(part);
+    }
+    auto emb = forch::op::add(forch::op::add(parts[0], parts[1]), parts[2])
+      | forch::op::repeat({1, 2});
+    return {emb | forch::op::cos | forch::op::cast(forch::DType::BF16),
+      emb | forch::op::sin | forch::op::cast(forch::DType::BF16)};
+  }
 
   // position_ids: [T] → cos/sin: [T, rotary_dim] BF16（配对两半共用同一值）
   std::pair<forch::Tensor, forch::Tensor> forward(
@@ -187,7 +236,7 @@ struct Qwen35Attention : public forch::nn::Module {
   bool    attn_output_gate;
   bool    fuse_rope;
 
-  forch::nn::QKVParallelLinear  qkv_proj;
+  QKVParallelLinear             qkv_proj;
   forch::nn::RowParallelLinear *o_proj;
   RMSNormZeroCentered          *q_norm;
   RMSNormZeroCentered          *k_norm;
@@ -334,11 +383,12 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
   forch::nn::ColumnParallelLinear *in_proj_a;     // [H, Nv]
   forch::nn::RowParallelLinear    *out_proj;      // [value_dim, H]
   forch::nn::Parameter            *conv1d_weight; // [C, 1, K]，depthwise
-  forch::nn::Parameter *A_log; // [Nv] 存储 dtype 随检查点（gdn_param_dtype）
+  forch::nn::Parameter *A_log;   // [Nv] 存储 dtype 随检查点（gdn_param_dtype）
   forch::nn::Parameter *dt_bias; // [Nv]
   RMSNormGated         *norm;    // dim = Dv
 
   forch::ProcessGroup group;
+  bool                scatter_nd_decode;
 
   // TP splits K and V heads; each rank keeps whole heads of every packed
   // q/k/v segment, so the local recurrence needs no communication.
@@ -353,7 +403,8 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
         key_dim(num_k_heads * head_k_dim), value_dim(num_v_heads * head_v_dim),
         conv_channels(2 * key_dim + value_dim),
         conv_kernel(config.linear_conv_kernel_dim), eps(config.rms_norm_eps),
-        group(engine_config.tp) {
+        group(engine_config.tp),
+        scatter_nd_decode(engine_config.optimization.scatter_nd_decode) {
     if (config.linear_num_key_heads % group.world_size()
       || config.linear_num_value_heads % config.linear_num_key_heads)
       throw std::invalid_argument("Qwen3.5: GDN heads incompatible with TP");
@@ -513,11 +564,22 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
         forch::op::add(a | forch::op::cast(forch::DType::FP32),
           dt_bias->get() | forch::op::cast(forch::DType::FP32))));
 
-    auto [gdn_out, state] = fused
-      ? flash_attention_gdn_bsnd(
-          q, k, v, beta, g, cache.state(), in.lengths, in.indices, in.valid)
-      : eager_attention_gdn_decode(q, k, v, beta, g, cache.state(), in.valid);
-    cache.update(conv_next, state);
+    const auto previous   = cache.state(&in);
+    auto [gdn_out, state] = [&] {
+      if (in.pack == cache::PackType::Compact) {
+        if (!fused)
+          return eager_attention_gdn_prefill(q, k, v, beta, g, previous,
+            in.valid, *in.eager_slots, *in.eager_state_rows);
+        return flash_attention_gdn_chunk(
+          q, k, v, beta, g, previous, in.lengths, in.valid, *in.active);
+      }
+      if (!fused)
+        return eager_attention_gdn_decode(q, k, v, beta, g, previous, in.valid);
+      return flash_attention_gdn_bsnd(
+        q, k, v, beta, g, previous, in.lengths, *in.indices, in.valid);
+    }();
+    cache.update(conv_next, state, &in,
+      scatter_nd_decode && in.pack == cache::PackType::SlotOrdered);
 
     // ── RMSNormGated + out_proj ──────────────────────────────────────────
     auto o     = gdn_out | forch::op::reshape({rows * num_v_heads, head_v_dim});
@@ -558,13 +620,14 @@ struct Qwen35DecoderLayer : public forch::nn::Module {
 
   forch::Tensor forward(forch::Tensor hidden, const Qwen35CacheView &caches,
     std::pair<forch::Tensor, forch::Tensor> position_embeddings,
-    const ForwardInputs &in, bool fused_gdn) const {
+    const ForwardInputs &in, const cache::GDNInputs &gdn,
+    bool fused_gdn) const {
     auto attn_residual = hidden;
     auto h             = input_layernorm->forward(hidden);
     if (is_full_attention)
       h = self_attn->forward(h, std::move(position_embeddings), *caches.kv, in);
     else
-      h = linear_attn->forward(h, *caches.gdn, *in.gdn, fused_gdn);
+      h = linear_attn->forward(h, *caches.gdn, gdn, fused_gdn);
     h = forch::op::add(h, attn_residual);
 
     auto mlp_residual = h;
@@ -576,6 +639,8 @@ struct Qwen35DecoderLayer : public forch::nn::Module {
 
 // ── 文本塔（HF 权重前缀 model.language_model.*）─────────────────────────
 struct Qwen35TextModel : public forch::nn::Module {
+  bool                                       multimodal;
+  int64_t                                    hidden_size;
   forch::nn::Embedding                      *embed_tokens;
   forch::nn::ModuleList<Qwen35DecoderLayer> *layers;
   RMSNormZeroCentered                       *norm;
@@ -583,6 +648,8 @@ struct Qwen35TextModel : public forch::nn::Module {
 
   Qwen35TextModel(
     const Qwen35Config &config, const engine::EngineConfig &engine_config) {
+    multimodal   = config.multimodal;
+    hidden_size  = config.hidden_size;
     embed_tokens = register_loadable("embed_tokens",
       forch::nn::Embedding(
         config.vocab_size, config.hidden_size, forch::DType::BF16));
@@ -604,21 +671,43 @@ struct Qwen35TextModel : public forch::nn::Module {
     rotary_emb = register_loadable("rotary_emb", Qwen35RotaryEmbedding(config));
   }
 
-  forch::Tensor forward(const ForwardInputs &in,
-    const std::vector<Qwen35CacheView> &caches, bool fused_gdn) const {
+  /// on_layer observes each layer output (HF hidden_states[layer + 1]).
+  forch::Tensor forward(const ForwardInputs &in, const cache::GDNInputs &gdn,
+    const std::vector<Qwen35CacheView> &caches, bool fused_gdn,
+    const LayerHook &on_layer = {}) const {
     if (caches.size() < layers->size())
       throw forch::exception("qwen3.5: missing layer caches");
-    auto hidden_states       = embed_tokens->forward(in.input_ids);
-    auto position_embeddings = rotary_emb->forward(in.position_ids);
-    for (size_t i = 0; i < layers->size(); ++i)
+    auto       hidden_states = embed_tokens->forward(in.input_ids);
+    const auto rows          = in.input_ids.shape()[0];
+    if (multimodal) {
+      auto indices = forch::op::create_input({rows}, forch::DType::INT64)
+                       .set_name("vis_indices");
+      auto updates =
+        forch::op::create_input({rows, hidden_size}, forch::DType::FP32)
+          .set_name("pooler_updates");
+      std::vector<int64_t> row_ids(rows);
+      std::iota(row_ids.begin(), row_ids.end(), 0);
+      auto mask = forch::op::equal()(indices,
+                    forch::op::load_from_vector(std::move(row_ids), {rows}))
+        | forch::op::reshape({rows, 1});
+      hidden_states = forch::op::select()(
+        mask, updates | forch::op::cast(forch::DType::BF16), hidden_states);
+    }
+    auto position_embeddings = multimodal
+      ? rotary_emb->multimodal_forward(rows)
+      : rotary_emb->forward(in.position_ids);
+    for (size_t i = 0; i < layers->size(); ++i) {
       hidden_states = (*layers)[i]->forward(
-        hidden_states, caches[i], position_embeddings, in, fused_gdn);
+        hidden_states, caches[i], position_embeddings, in, gdn, fused_gdn);
+      if (on_layer)
+        on_layer(static_cast<int64_t>(i), hidden_states);
+    }
 
     return norm->forward(hidden_states);
   }
 };
 
-// ── 多模态壳层（权重前缀 model.*，vision/mtp 键不注册即跳过）────────────
+// ── 文本壳层（权重前缀 model.*，视觉塔由 runner 单独持有）────────────
 struct Qwen35Model : public forch::nn::Module {
   Qwen35TextModel *language_model;
 
@@ -628,9 +717,9 @@ struct Qwen35Model : public forch::nn::Module {
       "language_model", Qwen35TextModel(config, engine_config));
   }
 
-  forch::Tensor forward(const ForwardInputs &in,
+  forch::Tensor forward(const ForwardInputs &in, const cache::GDNInputs &gdn,
     const std::vector<Qwen35CacheView> &caches, bool fused_gdn) const {
-    return language_model->forward(in, caches, fused_gdn);
+    return language_model->forward(in, gdn, caches, fused_gdn);
   }
 };
 
@@ -649,8 +738,10 @@ struct Qwen35ForCausalLM : public forch::nn::Module {
   }
 
   forch::op::TopKOutputs forward(const ForwardInputs &in,
-    const std::vector<Qwen35CacheView> &caches, bool fused_gdn) const {
-    return lm_head->forward(model->forward(in, caches, fused_gdn));
+    const cache::GDNInputs &gdn, const std::vector<Qwen35CacheView> &caches,
+    bool fused_gdn) const {
+    return lm_head->forward(select_output_hidden(
+      model->forward(in, gdn, caches, fused_gdn), in.output_indices));
   }
 };
 

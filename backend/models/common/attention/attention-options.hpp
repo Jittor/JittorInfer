@@ -7,7 +7,10 @@
 namespace finer::models {
 
 // CANN FusedInferAttentionScore attribute values, translated only here.
+// inner_precise is a 2-bit bitmask: 0 enters the SplitFuse TND kernel for BF16
+// up to head_dim=256; non-zero routes GQA TND back to legacy PFA (64/128/192).
 enum class AttentionPrecision : int64_t {
+  Default         = 0,
   HighPerformance = 1,
   HighPrecision   = 2
 };

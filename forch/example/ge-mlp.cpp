@@ -3,6 +3,7 @@
 #include "forch/ops/function.hpp"
 #include "forch/ops/input.hpp"
 #include "forch/ops/mat_mul.hpp"
+#include "forch/ops/permute.hpp"
 #include "forch/ops/rms_norm.hpp"
 
 #include "forch/backend/forch-ge.hpp"
@@ -46,7 +47,7 @@ struct Layer {
           {out_features, 1}, DType::FP32)
                .set_name(name + ".bias")),
         gamma(op::load_from_buffer(reinterpret_cast<Buffer>(gamma_data.data()),
-          {out_features, 1}, DType::FP32)
+          {out_features}, DType::FP32)
                 .set_name(name + ".norm")),
         name(name) {}
 
@@ -54,8 +55,10 @@ struct Layer {
     auto mm   = op::mat_mul()(weight, input).set_name(name + ".mm");
     auto add  = op::add(mm, bias).set_name(name + ".add");
     auto silu = op::silu(add).set_name(name + ".silu");
-    auto norm = op::rms_norm(0.00001f)(silu, gamma).set_name(name + ".rmsnorm");
-    return norm;
+    // RMSNorm normalizes the last axis; this example stores [features, batch].
+    auto norm = op::rms_norm(0.00001f)(op::permute({1, 0})(silu), gamma)
+                  .set_name(name + ".rmsnorm");
+    return op::permute({1, 0})(norm);
   }
 
   std::vector<float> forward_cpu(const std::vector<float> &input,
@@ -135,7 +138,8 @@ int main(int argc, char **argv) {
   auto out = layer3.forward(h2);
 
   // GE Backend Build
-  Backend      backend = GEBackend(AscendDevice::from_env());
+  auto         device  = AscendDevice::from_env();
+  Backend      backend = GEBackend(device);
   forch::Graph graph_ir({out});
   graph_ir.set_name("ge-mlp");
   auto graph = backend.build(graph_ir);
@@ -144,7 +148,12 @@ int main(int argc, char **argv) {
   graph.compile();
 
   std::cout << "=== Loading Graph ===" << std::endl;
-  graph.load();
+  const auto graph_memory       = graph.memory_requirements();
+  auto       graph_buffer_input = std::make_shared<forch::Device::Buffer>(
+    device.allocate(graph_memory.input_bytes));
+  auto graph_buffer_output = std::make_shared<forch::Device::Buffer>(
+    device.allocate(graph_memory.output_bytes));
+  graph.load(graph_buffer_input, graph_buffer_output);
 
   // Prepare random input data
   auto input_data = create_random_buffer(input_dim * batch_size);
@@ -154,13 +163,15 @@ int main(int argc, char **argv) {
       .set_name("input");
 
   std::cout << "=== Running Graph ===" << std::endl;
-  auto outputs = graph.run({input_tensor});
+  auto outputs     = graph.run({input_tensor});
+  auto host_output = outputs[0] | to_host(backend);
 
   std::cout << "Output Tensor Info: ";
   outputs[0].get_op()->dump(std::cout);
   std::cout << std::endl;
 
-  const float *out_ptr = reinterpret_cast<const float *>(outputs[0].get_data());
+  const float *out_ptr =
+    reinterpret_cast<const float *>(host_output.get_data());
 
   // CPU Verification
   std::cout << "=== Running CPU Verification ===" << std::endl;
@@ -171,11 +182,15 @@ int main(int argc, char **argv) {
   auto cpu_out =
     layer3.forward_cpu(cpu_h2, hidden_dim2, output_dim, batch_size);
 
+  bool  correct  = true;
   float max_diff = 0.0f;
   float sum_diff = 0.0;
   for (int i = 0; i < output_dim * batch_size; ++i) {
     float diff =
       std::abs(cpu_out[i] - out_ptr[i]) / (std::abs(cpu_out[i]) + 1e-6f);
+    correct = correct && std::isfinite(out_ptr[i])
+      && std::abs(cpu_out[i] - out_ptr[i])
+        <= 1e-5f + 1e-3f * std::abs(cpu_out[i]);
     max_diff = std::max(max_diff, diff);
     sum_diff += diff;
 
@@ -188,5 +203,6 @@ int main(int argc, char **argv) {
   std::cout << "Mean Difference: " << sum_diff / (output_dim * batch_size)
             << std::endl;
 
-  return 0;
+  std::cout << (correct ? "MLP: PASS" : "MLP: FAIL") << std::endl;
+  return correct ? 0 : 1;
 }

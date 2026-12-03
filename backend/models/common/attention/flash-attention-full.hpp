@@ -40,7 +40,7 @@ inline forch::Tensor flash_attention_full_tnd(const cache::AttentionInputs &in,
   auto options = flash_options(q.shape()[1], k.shape()[1], scale, q.dtype(),
     FIA::InputLayout::TND,
     q.dtype() == forch::DType::FP16 ? AttentionPrecision::HighPrecision
-                                    : AttentionPrecision::HighPerformance,
+                                    : AttentionPrecision::Default,
     AttentionMaskMode::RightAlignedCausal);
   options.block_size = in.block_size;
   FIA::OptionalInputs extra;
@@ -53,23 +53,60 @@ inline forch::Tensor flash_attention_full_tnd(const cache::AttentionInputs &in,
     extra);
 }
 
+// Each compact query becomes a single-token BSND batch. Its KV length is
+// cursor + query_offset + 1, so future keys are excluded without a mask.
+// Retained fallback for head dimensions unsupported by paged TND.
+inline forch::Tensor flash_attention_full_token_bsnd(
+  const cache::AttentionInputs &in, const forch::Tensor &q,
+  const forch::Tensor &k, const forch::Tensor &v, float scale) {
+  using FIA = forch::op::FusedInferAttention;
+  validate_flash_full(q, k, v, scale);
+  const auto  t       = q.shape()[0];
+  const auto &lengths = required(in.token_kv_lengths, "token KV lengths");
+  const auto &blocks  = required(in.token_block_table, "token block table");
+  if (lengths.shape() != forch::Shape{t} || blocks.dim() != 2
+    || blocks.shape()[0] != t)
+    throw forch::exception("TokenBSND metadata must have one row per query");
+  auto options = flash_options(q.shape()[1], k.shape()[1], scale, q.dtype(),
+    FIA::InputLayout::BSND, AttentionPrecision::HighPerformance,
+    AttentionMaskMode::Explicit);
+  options.block_size = in.block_size;
+  FIA::OptionalInputs extra;
+  extra.actual_seq_lengths_kv = lengths;
+  extra.block_table           = blocks;
+  return forch::op::fused_infer_attention(options)(flash_slot_view(q, t),
+           flash_paged_view(k, in.block_size),
+           flash_paged_view(v, in.block_size), extra)
+    | forch::op::reshape(q.shape());
+}
+
 // Slot-ordered Q [B*Q,H,D]. Contiguous storage reads [B,S,N,D] slot views;
 // paged storage reads [blocks, block, N*D] through the slot block table.
-// Multi-query chunks also need the per-query causal mask.
+// Multi-query chunks use an explicit decode_mask when provided (dense storage
+// or non-causal sliding windows such as DraftKVRing), or RightAlignedCausal
+// with the constant causal_mask template for paged causal verify graphs.
 inline forch::Tensor flash_attention_full_bsnd(const cache::AttentionInputs &in,
   const forch::Tensor &q, const forch::Tensor &k, const forch::Tensor &v,
   float scale, bool paged) {
   using FIA = forch::op::FusedInferAttention;
   validate_flash_full(q, k, v, scale);
-  const auto b = in.slots;
-  if (q.shape()[0] % b || (q.shape()[0] > b && !in.decode_mask))
+  const auto b           = in.slots;
+  const bool multi_query = q.shape()[0] > b;
+  const bool causal      = paged && multi_query && !in.decode_mask;
+  if (q.shape()[0] % b || (multi_query && !in.decode_mask && !causal))
     throw forch::exception(
       "flash full BSND requires equal slot packing and a chunk mask");
+  const auto precision = causal
+    ? (q.dtype() == forch::DType::FP16 ? AttentionPrecision::HighPrecision
+                                       : AttentionPrecision::Default)
+    : AttentionPrecision::HighPerformance;
+  const auto mask_mode = causal ? AttentionMaskMode::RightAlignedCausal
+                                : AttentionMaskMode::Explicit;
   auto options = flash_options(q.shape()[1], k.shape()[1], scale, q.dtype(),
-    FIA::InputLayout::BSND, AttentionPrecision::HighPerformance,
-    AttentionMaskMode::Explicit);
+    FIA::InputLayout::BSND, precision, mask_mode);
   FIA::OptionalInputs extra;
-  extra.atten_mask = in.decode_mask;
+  extra.atten_mask =
+    causal ? required(in.causal_mask, "causal mask") : in.decode_mask;
   extra.actual_seq_lengths_kv =
     required(in.decode_kv_lengths, "decode KV lengths");
   // Paged pools are not slot-divisible; only contiguous storage has slot views.

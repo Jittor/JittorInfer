@@ -9,8 +9,10 @@
 
 #include "ge/compliant_node_builder.h"
 #include "ge/es_c_graph_builder.h"
+#include "ge/es_c_tensor_holder.h"
 #include "ge/esb_funcs.h"
 #include "ge/ge_api_v2.h"
+#include "graph/gnode.h"
 
 #include "exe_graph/runtime/storage_format.h"
 #include "exe_graph/runtime/storage_shape.h"
@@ -188,13 +190,14 @@ int forch_ge_session_compile(forch_ge_session_t *s, uint32_t graph_id) {
   return 0;
 }
 
-int forch_ge_session_load(forch_ge_session_t *s, uint32_t graph_id) {
+int forch_ge_session_load(
+  forch_ge_session_t *s, uint32_t graph_id, void *stream) {
   if (s == nullptr || s->session == nullptr) {
     set_error("forch_ge_session_load: null session");
     return -1;
   }
   const std::map<ge::AscendString, ge::AscendString> options;
-  auto status = s->session->LoadGraph(graph_id, options, nullptr);
+  auto status = s->session->LoadGraph(graph_id, options, stream);
   if (status != ge::SUCCESS) {
     set_ge_error(status, "GeSession::LoadGraph failed");
     return -1;
@@ -234,55 +237,27 @@ gert::Tensor make_view(const gert::Tensor &src) {
 
 } // namespace
 
-int forch_ge_session_run(forch_ge_session_t *s, uint32_t graph_id,
-  forch_ge_rt_tensor_t *const *inputs, size_t n_in,
-  forch_ge_rt_tensor_t ***outputs_out, size_t *n_out) {
-  if (s == nullptr || s->session == nullptr || outputs_out == nullptr
-    || n_out == nullptr) {
-    set_error("forch_ge_session_run: null argument");
-    return -1;
-  }
-  *outputs_out = nullptr;
-  *n_out       = 0;
-
-  std::vector<gert::Tensor> ge_inputs;
-  ge_inputs.reserve(n_in);
-  for (size_t i = 0; i < n_in; ++i) {
-    if (inputs[i] == nullptr) {
-      set_error("forch_ge_session_run: null input tensor");
-      return -1;
-    }
-    ge_inputs.emplace_back(make_view(inputs[i]->tensor));
-  }
-
-  std::vector<gert::Tensor> ge_outputs;
-  auto status = s->session->RunGraph(graph_id, ge_inputs, ge_outputs);
+int forch_ge_session_run_stream(forch_ge_session_t *s, uint32_t graph_id,
+  void *stream, forch_ge_rt_tensor_t *const *inputs, size_t n_in,
+  forch_ge_rt_tensor_t *const *outputs, size_t n_out) {
+  std::vector<gert::Tensor> in, out;
+  for (size_t i = 0; i < n_in; ++i)
+    in.emplace_back(make_view(inputs[i]->tensor));
+  for (size_t i = 0; i < n_out; ++i)
+    out.emplace_back(make_view(outputs[i]->tensor));
+  auto status = s->session->RunGraphWithStreamAsync(graph_id, stream, in, out);
   if (status != ge::SUCCESS) {
-    set_ge_error(status, "GeSession::RunGraph failed");
+    set_ge_error(status, "GeSession::RunGraphWithStreamAsync failed");
     return -1;
   }
-
-  auto **arr = static_cast<forch_ge_rt_tensor_t **>(
-    std::malloc(sizeof(forch_ge_rt_tensor_t *) * ge_outputs.size()));
-  if (arr == nullptr && !ge_outputs.empty()) {
-    set_error("forch_ge_session_run: out of memory");
+  if (out.size() != n_out) {
+    set_error("RunGraphWithStreamAsync changed output count");
     return -1;
   }
-  for (size_t i = 0; i < ge_outputs.size(); ++i) {
-    arr[i] = new (std::nothrow) forch_ge_rt_tensor_t();
-    if (arr[i] == nullptr) {
-      for (size_t j = 0; j < i; ++j) {
-        delete arr[j];
-      }
-      std::free(arr);
-      set_error("forch_ge_session_run: out of memory");
-      return -1;
-    }
-    arr[i]->tensor = std::move(ge_outputs[i]);
+  for (size_t i = 0; i < n_out; ++i) {
+    // GE can forward an input address for reference/identity outputs.
+    outputs[i]->tensor = std::move(out[i]);
   }
-
-  *outputs_out = arr;
-  *n_out       = ge_outputs.size();
   return 0;
 }
 
@@ -339,6 +314,9 @@ int forch_ge_rt_tensor_info(
   const auto &origin  = t->tensor.GetOriginShape();
   const auto &storage = t->tensor.GetStorageShape();
 
+  out->placement = static_cast<forch_ge_placement_t>(t->tensor.GetPlacement());
+  out->bytes     = static_cast<size_t>(
+    ge::GetSizeInBytes(t->tensor.GetShapeSize(), t->tensor.GetDataType()));
   out->data           = const_cast<void *>(t->tensor.GetAddr());
   out->origin_rank    = static_cast<int64_t>(origin.GetDimNum());
   out->storage_rank   = static_cast<int64_t>(storage.GetDimNum());
@@ -370,7 +348,17 @@ EsCTensorHolder *forch_ge_create_const_named(EsCGraphBuilder *owner,
     set_error("forch_ge_create_const_named: tensor create failed");
     return nullptr;
   }
-  tensor->SetData(reinterpret_cast<const uint8_t *>(value), data_size);
+  // The Forch DAG retains owning Const tensors; borrowed Const storage must
+  // remain alive and immutable until the graph is destroyed. This overload
+  // wraps that storage instead of copying every weight for every GE graph.
+  // GE requires a mutable pointer here; it must not write to Const storage.
+  if (tensor->SetData(
+        const_cast<uint8_t *>(static_cast<const uint8_t *>(value)), data_size,
+        [](uint8_t *) {})
+    != ge::GRAPH_SUCCESS) {
+    set_error("forch_ge_create_const_named: SetData failed");
+    return nullptr;
+  }
   auto av = ge::AttrValue();
   if (av.SetAttrValue(*tensor) != ge::GRAPH_SUCCESS) {
     set_error("forch_ge_create_const_named: SetAttrValue failed");
@@ -419,6 +407,117 @@ EsCTensor *forch_ge_create_tensor(const void *value, size_t data_size,
   }
   tensor->SetData(reinterpret_cast<const uint8_t *>(value), data_size);
   return reinterpret_cast<EsCTensor *>(tensor.release());
+}
+
+namespace {
+/* 与 CANN ge examples/custom_es_api 的 MyEsConv2D 一致：连边后从节点自身的
+ * input desc 读取（shape/dtype 已由连边填充），仅覆盖 format 字段后写回。 */
+bool set_port_format(
+  ge::GNode &node, int32_t idx, ge::Format format, const char *port) {
+  ge::TensorDesc desc;
+  if (node.GetInputDesc(idx, desc) != ge::GRAPH_SUCCESS) {
+    set_error(
+      (std::string("forch_ge_conv2d: GetInputDesc(") + port + ") failed")
+        .c_str());
+    return false;
+  }
+  desc.SetFormat(format);
+  if (node.UpdateInputDesc(idx, desc) != ge::GRAPH_SUCCESS) {
+    set_error(
+      (std::string("forch_ge_conv2d: UpdateInputDesc(") + port + ") failed")
+        .c_str());
+    return false;
+  }
+  return true;
+}
+} // namespace
+
+// TODO: 把算子相关的拆分到单独文件里去
+EsCTensorHolder *forch_ge_conv2d(EsCTensorHolder *x, EsCTensorHolder *filter,
+  EsCTensorHolder *bias, const int64_t *strides, int64_t strides_num,
+  const int64_t *pads, int64_t pads_num, const int64_t *dilations,
+  int64_t dilations_num, int64_t groups, int64_t offset_x) {
+  if (x == nullptr || filter == nullptr || strides == nullptr || pads == nullptr
+    || dilations == nullptr) {
+    set_error("forch_ge_conv2d: null input");
+    return nullptr;
+  }
+
+  // 复刻 CANN ge examples/custom_es_api 的 MyEsConv2D：直接用
+  // CompliantNodeBuilder 手工构建 Conv2D 节点（不依赖 es_all 生成的
+  // EsConv2D），并在连边后修正端口 format。生成代码不设置端口 desc 的
+  // format（保持 ND），而 infershape 要求 x/filter 为 NCHW、输出 y 也为
+  // NCHW。
+  auto &builder  = x->GetOwnerBuilder();
+  auto  ge_graph = builder.GetGraph();
+
+  auto node =
+    ge::es::CompliantNodeBuilder(ge_graph)
+      .OpType("Conv2D")
+      .Name(builder.GenerateNodeName("Conv2D").GetString())
+      .IrDefInputs({{"x", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"filter", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"bias", ge::es::CompliantNodeBuilder::kEsIrInputOptional, ""},
+        {"offset_w", ge::es::CompliantNodeBuilder::kEsIrInputOptional, ""}})
+      .IrDefOutputs(
+        {{"y", ge::es::CompliantNodeBuilder::kEsIrOutputRequired, ""}})
+      .IrDefAttrs({
+        {"strides", ge::es::CompliantNodeBuilder::kEsAttrRequired, "ListInt",
+          ge::es::CreateFrom(
+            std::vector<int64_t>(strides, strides + strides_num))},
+        {"pads", ge::es::CompliantNodeBuilder::kEsAttrRequired, "ListInt",
+          ge::es::CreateFrom(std::vector<int64_t>(pads, pads + pads_num))},
+        {"dilations", ge::es::CompliantNodeBuilder::kEsAttrOptional, "ListInt",
+          ge::es::CreateFrom(
+            std::vector<int64_t>(dilations, dilations + dilations_num))},
+        {"groups", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Int",
+          ge::es::CreateFrom(static_cast<int64_t>(groups))},
+        {"data_format", ge::es::CompliantNodeBuilder::kEsAttrOptional, "String",
+          ge::es::CreateFrom(ge::AscendString("NCHW"))},
+        {"offset_x", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Int",
+          ge::es::CreateFrom(static_cast<int64_t>(offset_x))},
+      })
+      .Build();
+
+  if (ge::es::AddEdgeAndUpdatePeerDesc(
+        *ge_graph, x->GetProducer(), x->GetOutIndex(), node, 0)
+    != ge::GRAPH_SUCCESS) {
+    set_error("forch_ge_conv2d: link x failed");
+    return nullptr;
+  }
+  if (ge::es::AddEdgeAndUpdatePeerDesc(
+        *ge_graph, filter->GetProducer(), filter->GetOutIndex(), node, 1)
+    != ge::GRAPH_SUCCESS) {
+    set_error("forch_ge_conv2d: link filter failed");
+    return nullptr;
+  }
+  if (bias != nullptr
+    && ge::es::AddEdgeAndUpdatePeerDesc(
+         *ge_graph, bias->GetProducer(), bias->GetOutIndex(), node, 2)
+      != ge::GRAPH_SUCCESS) {
+    set_error("forch_ge_conv2d: link bias failed");
+    return nullptr;
+  }
+
+  // GE 的 Conv2D infershape 要求 x 为 NCHW/NHWC、filter 为 NCHW/HWCN、
+  // 输出 y 为 NCHW/NHWC。
+  if (!set_port_format(node, 0, ge::FORMAT_NCHW, "x")
+    || !set_port_format(node, 1, ge::FORMAT_NCHW, "filter")) {
+    return nullptr;
+  }
+
+  ge::TensorDesc y_desc;
+  if (node.GetOutputDesc(0, y_desc) != ge::GRAPH_SUCCESS) {
+    set_error("forch_ge_conv2d: GetOutputDesc(0) failed");
+    return nullptr;
+  }
+  y_desc.SetFormat(ge::FORMAT_NCHW);
+  if (node.UpdateOutputDesc(0, y_desc) != ge::GRAPH_SUCCESS) {
+    set_error("forch_ge_conv2d: fix output format failed");
+    return nullptr;
+  }
+
+  return builder.GetTensorHolderFromNode(std::move(node), 0);
 }
 
 } // extern "C"

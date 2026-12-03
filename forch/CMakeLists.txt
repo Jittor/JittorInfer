@@ -28,6 +28,9 @@ target_include_directories(
 )
 
 option(FORCH_ENABLE_GE "Enable GE backend" ON)
+# The environment supplies the initial ES prefix for a fresh CMake cache.
+set(FORCH_ES_ROOT "$ENV{FORCH_ES_ROOT}" CACHE PATH "Install prefix of the prebuilt es_all package")
+
 option(FORCH_ENABLE_ASCEND "Enable Ascend device support" ${FORCH_ENABLE_GE})
 if(FORCH_ENABLE_GE AND NOT FORCH_ENABLE_ASCEND)
   message(FATAL_ERROR "FORCH_ENABLE_GE requires FORCH_ENABLE_ASCEND")

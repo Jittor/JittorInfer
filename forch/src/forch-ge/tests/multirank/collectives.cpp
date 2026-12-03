@@ -43,8 +43,8 @@ using mr::tol_for;
 
 // An empty expected entry means that output is not checked (non-root ranks).
 template <class F>
-int run_case(const char *name, Backend &backend, DType dt, int64_t world,
-  const TensorList &feed, F build,
+int run_case(const forch::Device &device, const char *name, Backend &backend,
+  DType dt, int64_t world, const TensorList &feed, F build,
   const std::vector<std::vector<float>> &expected) {
   TensorList outs;
   try {
@@ -72,14 +72,26 @@ int run_case(const char *name, Backend &backend, DType dt, int64_t world,
   auto graph = backend.build(gir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &e) {
     std::printf("  %-37s COMPILE-FAIL %s\n", name, e.what());
     return 2;
   }
 
   try {
-    auto res = graph.run(feed);
+    auto       res = graph.run(feed);
+    TensorList host_results;
+    for (size_t i = 0; i < names.size(); ++i)
+      if (!expected[i].empty())
+        host_results.push_back(res.get(names[i]) | forch::to_host(backend));
+    size_t host_index = 0;
 
     int    bad       = 0;
     double worst_all = 0.0;
@@ -87,8 +99,8 @@ int run_case(const char *name, Backend &backend, DType dt, int64_t world,
       if (expected[i].empty())
         continue;
 
-      Tensor       t = res.get(names[i]);
-      const size_t n = numel(t.shape());
+      const Tensor &t = host_results[host_index++];
+      const size_t  n = numel(t.shape());
       if (t.shape() != outs[i].shape() || n != expected[i].size()
         || t.dtype() != dt || outs[i].dtype() != dt) {
         std::printf("  %-37s META-FAIL   out%zu shape=%s dtype=%d\n", name, i,
@@ -201,10 +213,11 @@ constexpr int64_t MM_K = 256;
 constexpr int64_t MM_N = 32;
 
 struct Ctx {
-  Backend     &backend;
-  DType        dt;
-  ProcessGroup group;
-  FeedArena   &arena;
+  const forch::Device &device;
+  Backend             &backend;
+  DType                dt;
+  ProcessGroup         group;
+  FeedArena           &arena;
 
   int64_t rank() const {
     return group.rank_id();
@@ -228,8 +241,8 @@ int case_all_reduce(Ctx &ctx) {
     want[i] = static_cast<float>(s);
   }
 
-  return run_case("all_reduce", ctx.backend, ctx.dt, ctx.world(), feed,
-    [&] { return TensorList{forch::op::all_reduce(in_ph, ctx.group)}; },
+  return run_case(ctx.device, "all_reduce", ctx.backend, ctx.dt, ctx.world(),
+    feed, [&] { return TensorList{forch::op::all_reduce(in_ph, ctx.group)}; },
     {want});
 }
 
@@ -250,8 +263,8 @@ int case_all_gather(Ctx &ctx) {
     }
   }
 
-  return run_case("all_gather", ctx.backend, ctx.dt, ctx.world(), feed,
-    [&] { return TensorList{forch::op::all_gather(in_ph, ctx.group)}; },
+  return run_case(ctx.device, "all_gather", ctx.backend, ctx.dt, ctx.world(),
+    feed, [&] { return TensorList{forch::op::all_gather(in_ph, ctx.group)}; },
     {want});
 }
 
@@ -274,7 +287,8 @@ int case_reduce_scatter(Ctx &ctx) {
     }
   }
 
-  return run_case("reduce_scatter", ctx.backend, ctx.dt, ctx.world(), feed,
+  return run_case(ctx.device, "reduce_scatter", ctx.backend, ctx.dt,
+    ctx.world(), feed,
     [&] { return TensorList{forch::op::reduce_scatter(in_ph, ctx.group)}; },
     {want});
 }
@@ -290,7 +304,8 @@ int case_broadcast(Ctx &ctx) {
     want[i] = base_val(static_cast<int64_t>(i), 0);
   }
 
-  return run_case("broadcast", ctx.backend, ctx.dt, ctx.world(), feed,
+  return run_case(ctx.device, "broadcast", ctx.backend, ctx.dt, ctx.world(),
+    feed,
     [&] {
       return TensorList{forch::op::broadcast(in_ph, ctx.group, /*root=*/0)};
     },
@@ -314,7 +329,7 @@ int case_reduce(Ctx &ctx) {
     }
   }
 
-  return run_case("reduce", ctx.backend, ctx.dt, ctx.world(), feed,
+  return run_case(ctx.device, "reduce", ctx.backend, ctx.dt, ctx.world(), feed,
     [&] { return TensorList{forch::op::reduce(in_ph, ctx.group, /*root=*/0)}; },
     {want});
 }
@@ -332,8 +347,8 @@ int case_all_to_all(Ctx &ctx) {
     }
   }
 
-  return run_case("all_to_all", ctx.backend, ctx.dt, ctx.world(), feed,
-    [&] { return TensorList{forch::op::all_to_all(in_ph, ctx.group)}; },
+  return run_case(ctx.device, "all_to_all", ctx.backend, ctx.dt, ctx.world(),
+    feed, [&] { return TensorList{forch::op::all_to_all(in_ph, ctx.group)}; },
     {want});
 }
 
@@ -354,8 +369,8 @@ int case_fused_matmul_all_reduce(Ctx &ctx) {
       acc[i] += mm_q[i];
   }
 
-  return run_case("fused_matmul_all_reduce", ctx.backend, ctx.dt, ctx.world(),
-    feed,
+  return run_case(ctx.device, "fused_matmul_all_reduce", ctx.backend, ctx.dt,
+    ctx.world(), feed,
     [&] {
       return TensorList{forch::op::fused_matmul_all_reduce(x1, x2, ctx.group)};
     },
@@ -390,8 +405,8 @@ int case_fused_matmul_all_reduce_add_rms_norm(Ctx &ctx) {
     acc[i] += static_cast<double>(res[i]);
   }
 
-  return run_case("fused_matmul_all_reduce_add_rms_norm", ctx.backend, ctx.dt,
-    ctx.world(), feed,
+  return run_case(ctx.device, "fused_matmul_all_reduce_add_rms_norm",
+    ctx.backend, ctx.dt, ctx.world(), feed,
     [&] {
       return TensorList{forch::op::fused_matmul_all_reduce_add_rms_norm(
         x1, x2, rs, ga, ctx.group)};
@@ -420,8 +435,8 @@ int case_fused_all_gather_matmul(Ctx &ctx) {
     }
   }
 
-  return run_case("fused_all_gather_matmul", ctx.backend, ctx.dt, ctx.world(),
-    feed,
+  return run_case(ctx.device, "fused_all_gather_matmul", ctx.backend, ctx.dt,
+    ctx.world(), feed,
     [&] {
       return TensorList{forch::op::fused_all_gather_matmul(x1, x2, ctx.group)};
     },
@@ -450,8 +465,8 @@ int case_fused_matmul_reduce_scatter(Ctx &ctx) {
     }
   }
 
-  return run_case("fused_matmul_reduce_scatter", ctx.backend, ctx.dt,
-    ctx.world(), feed,
+  return run_case(ctx.device, "fused_matmul_reduce_scatter", ctx.backend,
+    ctx.dt, ctx.world(), feed,
     [&] {
       return TensorList{
         forch::op::fused_matmul_reduce_scatter(x1, x2, ctx.group)};
@@ -535,7 +550,8 @@ int check_op_rules() {
  * collective's, so it is checked by the backend while it emits -- i.e. inside
  * `backend.build()`, not at Tensor construction.
  */
-int check_backend_dtype_rules(Backend &backend, ProcessGroup group) {
+int check_backend_dtype_rules(
+  const forch::Device &device, Backend &backend, ProcessGroup group) {
   int bad = 0;
 
   auto build = [&](const char *name, const Tensor &out) {
@@ -614,7 +630,7 @@ int main(int argc, char **argv) {
   int total = 0, passed = 0, skipped = 0, failed = preflight_failed;
   std::printf("-- backend rules --\n");
   failed += check_reconfigure_rejected(device);
-  failed += check_backend_dtype_rules(backend, group);
+  failed += check_backend_dtype_rules(device, backend, group);
 
   for (const auto &c : kCases) {
     if (only != "all" && only != c.name)
@@ -645,7 +661,7 @@ int main(int argc, char **argv) {
       }
     }
 
-    Ctx       ctx{backend, dt, group, arena};
+    Ctx       ctx{device, backend, dt, group, arena};
     const int rc = c.fn(ctx);
     if (rc == 0) {
       ++passed;

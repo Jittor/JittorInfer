@@ -1,7 +1,9 @@
+#include "../utils/graph-io.hpp"
 // Regression for the production cache update + TND prefill path. The oracle
 // stores logical slots independently and computes causal GQA in double
 // precision.
 #include "../models/common/attention/attention.hpp"
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <forch/backend/forch-ge.hpp>
@@ -32,20 +34,38 @@ static float sample(uint32_t x) {
 }
 int main(int argc, char **argv) {
   try {
-    GEBackend  backend(AscendDevice::from_env());
-    const bool slot_chunk = argc > 1 && std::string(argv[1]) == "slot";
-    const bool prefix     = argc > 1 && std::string(argv[1]) == "prefix";
+    auto       device = AscendDevice::from_env();
+    GEBackend  backend(device);
+    const bool token_bsnd = argc > 1
+      && (std::string(argv[1]) == "token"
+        || std::string(argv[1]) == "token-long");
+    const bool d256 = token_bsnd
+      || (argc > 1
+        && (std::string(argv[1]) == "d256"
+          || std::string(argv[1]) == "d256-long"
+          || std::string(argv[1]) == "slot-d256"));
+    const bool slot_chunk = argc > 1
+      && (std::string(argv[1]) == "slot"
+        || std::string(argv[1]) == "slot-d256");
+    const bool prefix = argc > 1 && std::string(argv[1]) == "prefix";
     const bool paged =
       prefix || (argc > 1 && std::string(argv[argc - 1]) == "paged");
-    const bool large =
-      argc > 1 && !slot_chunk && !prefix && std::string(argv[1]) != "paged";
-    const bool    long_context = large && std::string(argv[1]) == "long";
-    const int64_t B            = large ? (long_context ? 16 : 64) : 3;
-    const int64_t C            = large ? (long_context ? 4736 : 704) : 129;
-    const int64_t T            = slot_chunk ? B * 8
-                 : large                    ? (long_context ? 512 : 2048)
-                                            : 32;
-    const int64_t H = large ? 32 : 4, N = large ? 8 : 2, D = 128;
+    const bool large = argc > 1 && !slot_chunk && !prefix
+      && std::string(argv[1]) != "paged" && std::string(argv[1]) != "token"
+      && std::string(argv[1]) != "d256";
+    const bool long_context = large
+      && (std::string(argv[1]) == "long" || std::string(argv[1]) == "token-long"
+        || std::string(argv[1]) == "d256-long");
+    const int64_t B = large ? (long_context ? 16 : 64) : 3;
+    const int64_t C = large  ? (long_context ? 4736 : 704)
+      : (slot_chunk && d256) ? 256
+                             : 129;
+    const int64_t T = slot_chunk ? B * (d256 ? 6 : 8)
+      : large                    ? (long_context ? 512 : 2048)
+                                 : 32;
+    const int64_t H = large ? (d256 ? 8 : 32) : (slot_chunk && d256 ? 6 : 4),
+                  N = large && !d256 ? 8 : (slot_chunk && d256 ? 1 : 2),
+                  D = d256 ? 256 : 128;
     // Production path: one SlotMap and metadata, one layer of pools.
     cache::SlotMapConfig map_cfg;
     map_cfg.slots                 = B;
@@ -74,21 +94,23 @@ int main(int argc, char **argv) {
       auto        q = op::create_input({tq, H, D}, DType::BF16).set_name("q");
       auto        k = op::create_input({tq, N, D}, DType::BF16).set_name("k");
       auto        v = op::create_input({tq, N, D}, DType::BF16).set_name("v");
-      const auto &in  = packed ? prefill_inputs : decode_inputs;
-      auto [kc, vc]   = kv.update(k, v, in);
-      const auto type = packed && !slot_chunk ? cache::AttentionType::TND
-                       : paged ? cache::AttentionType::PagedBSND
-                               : cache::AttentionType::BSND;
+      const auto &in    = packed ? prefill_inputs : decode_inputs;
+      auto [kc, vc]     = kv.update(k, v, in);
+      const auto type   = packed && !slot_chunk
+                         ? (token_bsnd ? cache::AttentionType::TokenBSND
+                                       : cache::AttentionType::TND)
+                         : paged ? cache::AttentionType::PagedBSND
+                                 : cache::AttentionType::BSND;
       auto       output = finer::models::full_attention(
         type, in, q, kc, vc, 1 / std::sqrt(float(D)));
-      auto g = backend.build(
-        Graph({output.set_name("out")}), {.enable_host_input_indexes = false});
+      auto g = backend.build(Graph({output.set_name("out")}), {});
       g.compile();
-      g.load();
       return g;
     };
-    auto                 prefill = build(T, true), decode = build(B, false);
-    std::vector<int64_t> pos(B, 0);
+    auto prefill = build(T, true), decode = build(B, false);
+    finer::utils::load_graphs(
+      device, std::array<forch::Backend::Graph *, 2>{&prefill, &decode});
+    std::vector<int64_t>              pos(B, 0);
     std::vector<std::vector<int64_t>> histories(B);
     std::vector<uint16_t> logical_k(B * C * N * D), logical_v(B * C * N * D);
     int                   step    = 0;
@@ -136,9 +158,11 @@ int main(int argc, char **argv) {
       inputs.push_back(
         op::load_from_buffer(Buffer(v.data()), {tq, N, D}, DType::BF16)
           .set_name("v"));
-      const auto type = packed && !slot_chunk ? cache::AttentionType::TND
-        : paged                               ? cache::AttentionType::PagedBSND
-                                              : cache::AttentionType::BSND;
+      const auto type = packed && !slot_chunk
+        ? (token_bsnd ? cache::AttentionType::TokenBSND
+                      : cache::AttentionType::TND)
+        : paged ? cache::AttentionType::PagedBSND
+                : cache::AttentionType::BSND;
       const auto pack = packed && !slot_chunk ? cache::PackType::Compact
                                               : cache::PackType::SlotOrdered;
       if (!map->can_fit(count))
@@ -147,7 +171,7 @@ int main(int argc, char **argv) {
       meta.feed(count, tq, pack, type, inputs);
       kv.feed(inputs);
       auto outputs = (packed ? prefill : decode).run(inputs);
-      auto out     = outputs.get("out");
+      auto out     = outputs.get("out") | forch::to_host(backend);
       if (out.shape() != Shape{tq, H, D} || out.dtype() != DType::BF16)
         throw std::runtime_error("output metadata");
       auto data = reinterpret_cast<const uint16_t *>(out.get_data());
@@ -259,16 +283,21 @@ int main(int argc, char **argv) {
         holes[sid] = 1;
       run(holes, false);
     } else if (slot_chunk) {
+      const int64_t W = T / B;
       run({0, 0, 1}, false);
-      run({8, 3, 0}, true);
-      run({1, 0, 7}, true);
+      run({W, std::min<int64_t>(3, W), 0}, true);
+      run({1, 0, W - 1}, true);
       run({1, 1, 1}, false);
-      for (int i = 0; i < 14; ++i)
-        run({8, 1, 1}, true);
-      run({7, 0, 0}, true); // slot 0 reaches C exactly with a partial chunk
+      while (pos[0] + W < C)
+        run({W, pos[1] + 1 < C ? int64_t{1} : int64_t{0},
+              pos[2] + 1 < C ? int64_t{1} : int64_t{0}},
+          true);
+      // Slot 0 reaches C exactly with a partial chunk (including c=1 < W).
+      if (pos[0] < C)
+        run({C - pos[0], 0, 0}, true);
       map->reset_slot(0);
       pos[0] = 0;
-      run({2, 0, 8}, true);
+      run({2, 0, std::min<int64_t>(W, C - pos[2])}, true);
       run({1, 0, 1}, false);
     } else {
       run({0, 0, 1}, false); // first decode with holes and empty cache slots

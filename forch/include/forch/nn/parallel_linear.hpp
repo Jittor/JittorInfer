@@ -8,7 +8,6 @@
 #include "forch/ops/collective.hpp"
 #include "forch/ops/const.hpp"
 #include "forch/ops/mat_mul.hpp"
-#include <array>
 #include <cstring>
 #include <limits>
 
@@ -166,95 +165,6 @@ private:
   ProcessGroup group_;
   Parameter   *weight_ = nullptr;
   Parameter   *bias_   = nullptr;
-};
-
-// Head-aware Q/K/V projections with separate checkpoint tensors. Q may contain
-// several packed components per head (e.g. Qwen3.5's [query, gate]).
-class QKVParallelLinear : public Module {
-public:
-  static int64_t local_kv_heads(
-    int64_t q_heads, int64_t kv_heads, const ProcessGroup &group) {
-    const auto size = group.world_size();
-    if (q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads || q_heads % size
-      || (kv_heads >= size ? kv_heads % size : size % kv_heads))
-      throw exception("QKVParallelLinear: incompatible Q/KV heads and TP size");
-    return kv_heads >= size ? kv_heads / size : 1;
-  }
-
-  QKVParallelLinear(int64_t in_features, int64_t q_heads, int64_t kv_heads,
-    int64_t head_dim, ProcessGroup group, bool bias = true,
-    DType dtype = DType::FP32, int64_t q_components = 1)
-      : in_(in_features), q_heads_(q_heads), kv_heads_(kv_heads),
-        head_dim_(head_dim), q_components_(q_components), group_(group) {
-    local_kv_ = local_kv_heads(q_heads, kv_heads, group);
-    if (in_ <= 0 || head_dim_ <= 0 || q_components_ <= 0)
-      throw exception("QKVParallelLinear: feature sizes must be positive");
-    local_q_  = q_heads_ / group_.world_size();
-    kv_start_ = kv_heads_ >= group_.world_size()
-      ? group_.rank_id() * local_kv_
-      : group_.rank_id() / (group_.world_size() / kv_heads_);
-    q_proj    = register_loadable(
-      "q_proj", Linear(in_, local_q_ * head_dim_ * q_components_, bias, dtype));
-    k_proj = register_loadable(
-      "k_proj", Linear(in_, local_kv_ * head_dim_, bias, dtype));
-    v_proj = register_loadable(
-      "v_proj", Linear(in_, local_kv_ * head_dim_, bias, dtype));
-  }
-
-  int64_t local_query_heads() const {
-    return local_q_;
-  }
-  int64_t local_key_value_heads() const {
-    return local_kv_;
-  }
-  int64_t key_value_head_start() const {
-    return kv_start_;
-  }
-
-  std::array<Tensor, 3> forward(const Tensor &input) const {
-    if (input.dim() < 2 || input.shape().back() != in_)
-      throw exception("QKVParallelLinear: input must end in in_features");
-    return {
-      q_proj->forward(input), k_proj->forward(input), v_proj->forward(input)};
-  }
-
-  void load(Loader *loader, const std::string &prefix = "") override {
-    if (!loader)
-      throw exception("QKVParallelLinear: null loader");
-    ShardLoader shards(loader, *this, prefix);
-    Module::load(&shards, prefix);
-  }
-
-  Linear *q_proj, *k_proj, *v_proj;
-
-private:
-  struct ShardLoader : Loader {
-    Loader                  *source;
-    const QKVParallelLinear &layer;
-    std::string              prefix;
-    ShardLoader(
-      Loader *source, const QKVParallelLinear &layer, const std::string &prefix)
-        : source(source), layer(layer),
-          prefix(prefix.empty() ? "" : prefix + ".") {}
-    Tensor load(const std::string &name) override {
-      const auto suffix = name.substr(prefix.size());
-      const bool q      = suffix == "q_proj.weight" || suffix == "q_proj.bias";
-      const bool weight = suffix.ends_with(".weight");
-      auto       tensor = source->load(name);
-      const auto width  = layer.head_dim_ * (q ? layer.q_components_ : 1);
-      const auto heads  = q ? layer.q_heads_ : layer.kv_heads_;
-      if (tensor.shape()
-        != (weight ? Shape{heads * width, layer.in_} : Shape{heads * width}))
-        throw exception(
-          "QKVParallelLinear: checkpoint shape mismatch for " + name);
-      const auto count = q ? layer.local_q_ : layer.local_kv_;
-      const auto start = q ? layer.group_.rank_id() * count : layer.kv_start_;
-      return WeightShard::shard(tensor, 0, start * width, count * width);
-    }
-  };
-  int64_t      in_, q_heads_, kv_heads_, head_dim_, q_components_;
-  int64_t      local_q_, local_kv_, kv_start_;
-  ProcessGroup group_;
 };
 
 // Consumes input shards and sums their contributions into a full output.

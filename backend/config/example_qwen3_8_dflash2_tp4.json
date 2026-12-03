@@ -1,0 +1,44 @@
+{
+  "model": "/beegfs/model/Qwen/Qwen3.8-27B",
+  "model_options": {
+    "gdn_param_dtype": "bf16",
+    "vision_canvases": [512]
+  },
+  "engine": {
+    "n_context": 131072,
+    "decode_num_seqs": [4, 8, 16, 32, 64],
+    "prefill_graph_num_tokens": [128, 512, 2048],
+    "logits_topk": 128,
+    "graph_build_threads": 16,
+    "tensor_parallel_size": 4,
+    "kv_cache": {
+      "paged": true,
+      "prefix_caching": true,
+      "block_size": 128,
+      "num_pages": 15872,
+      "eviction_policy": "lru",
+      "gdn_cache_blocks": 320,
+      "gdn_checkpoint_policy": "prompt_end"
+    },
+    "optimization": {
+      "ge_precision_mode": "auto_bf16",
+      "fuse_rope": true,
+      "fuse_attention": true
+    },
+    "draft": {
+      "arch": "dflash2",
+      "model": "/beegfs/model/Qwen/Qwen3.8-27B-DFlash2",
+      "num_draft": [5, 5, 4, 3, 1],
+      "policy": "rejection",
+      "kv_pages": 3200
+    }
+  },
+  "frontend": {
+    "served_model_name": "qwen3.8-27b",
+    "host": "127.0.0.1",
+    "port": 8000,
+    "tool_call_parser": "qwen3_coder",
+    "reasoning_parser": "qwen3",
+    "engine_ready_timeout_secs": 7200
+  }
+}

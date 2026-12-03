@@ -20,6 +20,7 @@ target_include_directories(
 target_link_libraries(
   forch_infer INTERFACE
   forch::forch-ge
+  Threads::Threads
 )
 
 
@@ -35,7 +36,7 @@ foreach(SRC_FILE ${SRC_FILES})
 endforeach()
 
 # Server transports use ZMQ.
-target_link_libraries(engine_server PRIVATE libzmq Threads::Threads MPI::MPI_CXX)
+target_link_libraries(engine_server PRIVATE libzmq MPI::MPI_CXX)
 
 # Regression checks and model comparison harnesses are opt-in.
 option(BUILD_TESTING "Build backend regression checks and NPU harnesses" OFF)

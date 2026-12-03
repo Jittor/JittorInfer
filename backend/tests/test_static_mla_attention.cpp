@@ -1,8 +1,10 @@
+#include "../utils/graph-io.hpp"
 // Production MLA cache writes and TND/BSND attention, checked against a
 // double-precision oracle with separate RoPE and aliased latent K/V.
 // Optional token budget 128 exercises a real 127-token prefill sequence.
 #include "../cache/mla.hpp"
 #include "../models/common/attention/attention.hpp"
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <forch/backend/forch-ge.hpp>
@@ -33,7 +35,8 @@ static float sample(uint32_t x) {
 }
 int main(int argc, char **argv) {
   try {
-    GEBackend            backend(AscendDevice::from_env());
+    auto                 device = AscendDevice::from_env();
+    GEBackend            backend(device);
     const bool           large        = false;
     const bool           long_context = large && std::string(argv[1]) == "long";
     const int64_t        B            = large ? (long_context ? 16 : 64) : 3;
@@ -71,13 +74,13 @@ int main(int argc, char **argv) {
                                  : cache::AttentionType::BSND;
       auto       output = finer::models::mla_attention(
         type, in, q, qr, kc, rc, 1 / std::sqrt(float(D + R)));
-      auto g = backend.build(
-        Graph({output.set_name("out")}), {.enable_host_input_indexes = false});
+      auto g = backend.build(Graph({output.set_name("out")}), {});
       g.compile();
-      g.load();
       return g;
     };
-    auto                  prefill = build(T, true), decode = build(B, false);
+    auto prefill = build(T, true), decode = build(B, false);
+    finer::utils::load_graphs(
+      device, std::array<forch::Backend::Graph *, 2>{&prefill, &decode});
     std::vector<int64_t>  pos(B, 0);
     std::vector<uint16_t> logical_k(B * C * N * D), logical_v(B * C * N * D);
     std::vector<uint16_t> logical_r(B * C * R);
@@ -142,7 +145,7 @@ int main(int argc, char **argv) {
         inputs);
       kv.feed(inputs);
       auto outputs = (packed ? prefill : decode).run(inputs);
-      auto out     = outputs.get("out");
+      auto out     = outputs.get("out") | forch::to_host(backend);
       if (out.shape() != Shape{tq, H, D} || out.dtype() != DType::BF16)
         throw std::runtime_error("output metadata");
       auto data = reinterpret_cast<const uint16_t *>(out.get_data());

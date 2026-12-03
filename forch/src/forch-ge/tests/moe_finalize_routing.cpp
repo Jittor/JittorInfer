@@ -41,7 +41,8 @@ static std::vector<float> reference(const std::vector<float> &expanded_x,
 /// expanded_x rows are simple recognizable values. Identity row_idx still
 /// catches a broken adapter whenever k != T (slot-major vs token-major
 /// reads then disagree).
-static int run_case(Backend &backend, int64_t t, int64_t k, int64_t d) {
+static int run_case(const forch::Device &device, Backend &backend, int64_t t,
+  int64_t k, int64_t d) {
   auto in_x = op::create_input({t * k, d}, DType::FP32).set_name("expanded_x");
   auto in_r = op::create_input({t * k}, DType::INT32).set_name("row_idx");
   auto in_s = op::create_input({t, k}, DType::FP32).set_name("scales");
@@ -53,7 +54,14 @@ static int run_case(Backend &backend, int64_t t, int64_t k, int64_t d) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &err) {
     std::cerr << "T=" << t << " K=" << k << " compile failed: " << err.what()
               << std::endl;
@@ -81,9 +89,9 @@ static int run_case(Backend &backend, int64_t t, int64_t k, int64_t d) {
   auto r_t = op::load_from_vector(std::move(r), {t * k}).set_name("row_idx");
   auto s_t = op::load_from_vector(std::move(s), {t, k}).set_name("scales");
   auto e_t = op::load_from_vector(std::move(e), {t, k}).set_name("expert_idx");
-  auto outputs = graph.run({x_t, r_t, s_t, e_t});
-  const float *py =
-    reinterpret_cast<const float *>(outputs.get("y").get_data());
+  auto outputs    = graph.run({x_t, r_t, s_t, e_t});
+  auto host_y     = outputs.get("y") | forch::to_host(backend);
+  const float *py = reinterpret_cast<const float *>(host_y.get_data());
 
   std::vector<float>   xv(static_cast<size_t>(t) * k * d);
   std::vector<int32_t> rv(static_cast<size_t>(t) * k);
@@ -112,7 +120,8 @@ static int run_case(Backend &backend, int64_t t, int64_t k, int64_t d) {
 /// expanded_row_idx feeds the combine op unchanged — no caller-side
 /// permute. CPU reference over the sorted order:
 ///   y(i) = sum_s scales(i,s) * expanded_x[ row_idx[i*k+s] ]
-static int run_init_finalize_link(Backend &backend) {
+static int run_init_finalize_link(
+  const forch::Device &device, Backend &backend) {
   const int64_t        T = 2, k = 3, E = 3, D = 2, n = T * k;
   std::vector<int32_t> v = {0, 1, 2, 1, 0, 2}; // flat t-major experts
 
@@ -160,7 +169,14 @@ static int run_init_finalize_link(Backend &backend) {
   auto graph = backend.build(graph_ir);
   try {
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
   } catch (const std::exception &err) {
     std::cerr << "init_finalize_link: compile/load failed: " << err.what()
               << std::endl;
@@ -172,8 +188,8 @@ static int run_init_finalize_link(Backend &backend) {
   auto s_t =
     op::load_from_vector(std::move(w), Shape({T, k})).set_name("scales");
   auto         outputs = graph.run(TensorList{x_t, e_t, s_t});
-  const float *py =
-    reinterpret_cast<const float *>(outputs.get("y").get_data());
+  auto         host_y  = outputs.get("y") | forch::to_host(backend);
+  const float *py      = reinterpret_cast<const float *>(host_y.get_data());
 
   double max_abs = 0.0, max_rel = 0.0;
   for (size_t i = 0; i < yref.size(); ++i) {
@@ -188,14 +204,16 @@ static int run_init_finalize_link(Backend &backend) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = forch::AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
   int       fails   = 0;
-  fails += run_case(backend, 2, 2, 4); // regression (passed before)
-  fails += run_case(backend, 8, 6, 4); // repro of backend compare failure
-  fails += run_case(backend, 8, 2, 4); // isolate T
-  fails += run_case(backend, 2, 6, 4); // isolate K
-  fails += run_init_finalize_link(backend);
+  fails += run_case(device, backend, 2, 2, 4); // regression (passed before)
+  fails +=
+    run_case(device, backend, 8, 6, 4); // repro of backend compare failure
+  fails += run_case(device, backend, 8, 2, 4); // isolate T
+  fails += run_case(device, backend, 2, 6, 4); // isolate K
+  fails += run_init_finalize_link(device, backend);
   std::cout << (fails == 0 ? "All Finalize cases passed." : "Finalize FAILED")
             << std::endl;
   return fails == 0 ? 0 : 1;

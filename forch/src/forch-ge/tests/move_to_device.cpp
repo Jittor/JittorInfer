@@ -23,7 +23,8 @@ static bool almost_equal(
 }
 
 // device 上的 var 作为 scatter_update 的输入被更新
-int test_device_tensor_scatter_update(Backend &backend) {
+int test_device_tensor_scatter_update(
+  const forch::Device &device, Backend &backend) {
   // 初始 var: [1, 2, 3, 4, 5]
   Shape              var_shape = {5};
   std::vector<float> var_data  = {1, 2, 3, 4, 5};
@@ -45,7 +46,9 @@ int test_device_tensor_scatter_update(Backend &backend) {
   auto var_device = host_var | forch::to_device(backend);
 
   // 2. 构建 scatter_update 图：device var 将被就地更新
-  auto var_ph = op::create_input(var_shape, DType::FP32).set_name("var_dev");
+  auto var_ph =
+    op::create_input(var_shape, DType::FP32, op::InputPlacement::Device)
+      .set_name("var_dev");
   auto indices =
     op::create_input(indices_shape, DType::INT32).set_name("indices_dev");
   auto updates =
@@ -56,7 +59,14 @@ int test_device_tensor_scatter_update(Backend &backend) {
   auto graph =
     backend.build(forch::Graph({out}).set_name("test_device_scatter_update"));
   graph.compile();
-  graph.load();
+  {
+    const auto memory       = graph.memory_requirements();
+    auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.input_bytes));
+    auto buffer_output = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.output_bytes));
+    graph.load(buffer_input, buffer_output);
+  }
 
   // 3. 以 device tensor 为 var 输入运行 graph
   auto indices_tensor =
@@ -69,8 +79,10 @@ int test_device_tensor_scatter_update(Backend &backend) {
   auto outputs = graph.run({var_device, indices_tensor, updates_tensor});
 
   // 4. 验证输出
+  auto host_scatter_dev_out =
+    outputs.get("scatter_dev_out") | forch::to_host(backend);
   const float *out_ptr =
-    reinterpret_cast<const float *>(outputs.get("scatter_dev_out").get_data());
+    reinterpret_cast<const float *>(host_scatter_dev_out.get_data());
 
   if (outputs.get("scatter_dev_out").shape() != var_shape) {
     std::cerr << "FAIL: shape mismatch" << std::endl;
@@ -92,7 +104,8 @@ int test_device_tensor_scatter_update(Backend &backend) {
 }
 
 // 同一个 device var 多次 scatter_update，更新效果叠加累积
-int test_device_tensor_multi_run(Backend &backend) {
+int test_device_tensor_multi_run(
+  const forch::Device &device, Backend &backend) {
   Shape              var_shape = {5};
   std::vector<float> var_data  = {1, 2, 3, 4, 5};
 
@@ -101,15 +114,28 @@ int test_device_tensor_multi_run(Backend &backend) {
   auto var_device = host_var | forch::to_device(backend);
 
   // 构建图：固定占位符名字，每次 run 用不同数据填充
-  auto var_ph = op::create_input(var_shape, DType::FP32).set_name("var_dev");
-  auto indices_ph = op::create_input({-1}, DType::INT32).set_name("indices");
-  auto updates_ph = op::create_input({-1}, DType::FP32).set_name("updates");
-  auto out        = op::scatter_update()(var_ph, indices_ph, updates_ph);
+  auto var_ph =
+    op::create_input(var_shape, DType::FP32, op::InputPlacement::Device)
+      .set_name("var_dev");
+  auto indices_ph =
+    op::create_input({-1}, DType::INT32, op::InputPlacement::Device)
+      .set_name("indices");
+  auto updates_ph =
+    op::create_input({-1}, DType::FP32, op::InputPlacement::Device)
+      .set_name("updates");
+  auto out = op::scatter_update()(var_ph, indices_ph, updates_ph);
   out.set_name("out");
 
   auto graph = backend.build(forch::Graph({out}).set_name("test_multi_run"));
   graph.compile();
-  graph.load();
+  {
+    const auto memory       = graph.memory_requirements();
+    auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.input_bytes));
+    auto buffer_output = std::make_shared<forch::Device::Buffer>(
+      device.allocate(memory.output_bytes));
+    graph.load(buffer_input, buffer_output);
+  }
 
   // 第 1 次：初始 [1,2,3,4,5]，更新位置 0 → 100
   //         期望 [100,2,3,4,5]
@@ -123,9 +149,10 @@ int test_device_tensor_multi_run(Backend &backend) {
     auto updates_t =
       op::load_from_vector(std::move(updates_data), {1}).set_name("updates");
 
-    auto         outputs = graph.run({var_device, indices_t, updates_t});
-    const float *out_ptr =
-      reinterpret_cast<const float *>(outputs.get("out").get_data());
+    auto outputs  = graph.run({var_device, indices_t | to_device(backend),
+       updates_t | to_device(backend)});
+    auto host_out = outputs.get("out") | forch::to_host(backend);
+    const float *out_ptr = reinterpret_cast<const float *>(host_out.get_data());
 
     if (!almost_equal(out_ptr, expected.data(), expected.size())) {
       std::cerr << "FAIL multi_run[0]: values differ" << std::endl;
@@ -148,9 +175,10 @@ int test_device_tensor_multi_run(Backend &backend) {
     auto updates_t =
       op::load_from_vector(std::move(updates_data), {1}).set_name("updates");
 
-    auto         outputs = graph.run({var_device, indices_t, updates_t});
-    const float *out_ptr =
-      reinterpret_cast<const float *>(outputs.get("out").get_data());
+    auto outputs  = graph.run({var_device, indices_t | to_device(backend),
+       updates_t | to_device(backend)});
+    auto host_out = outputs.get("out") | forch::to_host(backend);
+    const float *out_ptr = reinterpret_cast<const float *>(host_out.get_data());
 
     if (!almost_equal(out_ptr, expected.data(), expected.size())) {
       std::cerr << "FAIL multi_run[1]: values differ" << std::endl;
@@ -173,9 +201,10 @@ int test_device_tensor_multi_run(Backend &backend) {
     auto updates_t =
       op::load_from_vector(std::move(updates_data), {2}).set_name("updates");
 
-    auto         outputs = graph.run({var_device, indices_t, updates_t});
-    const float *out_ptr =
-      reinterpret_cast<const float *>(outputs.get("out").get_data());
+    auto outputs  = graph.run({var_device, indices_t | to_device(backend),
+       updates_t | to_device(backend)});
+    auto host_out = outputs.get("out") | forch::to_host(backend);
+    const float *out_ptr = reinterpret_cast<const float *>(host_out.get_data());
 
     if (!almost_equal(out_ptr, expected.data(), expected.size())) {
       std::cerr << "FAIL multi_run[2]: values differ" << std::endl;
@@ -191,7 +220,8 @@ int test_device_tensor_multi_run(Backend &backend) {
 }
 
 // 析构测试：反复创建/销毁 device tensor，验证 aclrtFree 路径不崩溃
-int test_device_tensor_destructor(Backend &backend) {
+int test_device_tensor_destructor(
+  const forch::Device &device, Backend &backend) {
   // 使用较大的 tensor (64MB) 少量迭代：若未正确释放，累积分配会触发 OOM
   constexpr int kIters = 20;
   constexpr int kElems = 16 * 1024 * 1024; // 16M floats = 64MB
@@ -227,7 +257,7 @@ int test_device_tensor_destructor(Backend &backend) {
 }
 
 // 非 Const tensor 调用 to_device(backend) 应抛出异常
-int test_to_rejects_non_const(Backend &backend) {
+int test_to_rejects_non_const(const forch::Device &device, Backend &backend) {
   // Input placeholder 不是 Const
   auto input_t = op::create_input({10}, DType::FP32).set_name("not_const");
   try {
@@ -254,7 +284,8 @@ int test_to_rejects_non_const(Backend &backend) {
 }
 
 // FP16 和 INT32 两种 dtype 的 device tensor 基本功能
-int test_device_tensor_multi_dtype(Backend &backend) {
+int test_device_tensor_multi_dtype(
+  const forch::Device &device, Backend &backend) {
   // --- FP16 scatter_update ---
   {
     // FP16 常量: 1.0=0x3C00, 2.0=0x4000, 3.0=0x4200, 4.0=0x4400, 5.0=0x4500
@@ -269,7 +300,9 @@ int test_device_tensor_multi_dtype(Backend &backend) {
     auto var_device = host_var | forch::to_device(backend);
 
     // scatter_update: indices=[0,4], updates=[10.0=0x4900, 50.0=0x5240]
-    auto var_ph = op::create_input(var_shape, DType::FP16).set_name("var_fp16");
+    auto var_ph =
+      op::create_input(var_shape, DType::FP16, op::InputPlacement::Device)
+        .set_name("var_fp16");
     Shape                 indices_shape = {2};
     std::vector<int32_t>  indices_data  = {0, 4};
     Shape                 updates_shape = {2};
@@ -285,7 +318,14 @@ int test_device_tensor_multi_dtype(Backend &backend) {
 
     auto graph = backend.build(forch::Graph({out}).set_name("test_dtype_fp16"));
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
 
     auto idx_t = op::load_from_vector(std::move(indices_data), indices_shape)
                    .set_name("idx_fp16");
@@ -293,9 +333,10 @@ int test_device_tensor_multi_dtype(Backend &backend) {
       reinterpret_cast<Buffer>(updates_data.data()), updates_shape, DType::FP16)
                    .set_name("upd_fp16");
 
-    auto            outputs = graph.run({var_device, idx_t, upd_t});
+    auto outputs       = graph.run({var_device, idx_t, upd_t});
+    auto host_out_fp16 = outputs.get("out_fp16") | forch::to_host(backend);
     const uint16_t *out_ptr =
-      reinterpret_cast<const uint16_t *>(outputs.get("out_fp16").get_data());
+      reinterpret_cast<const uint16_t *>(host_out_fp16.get_data());
 
     for (size_t i = 0; i < expected.size(); ++i) {
       if (out_ptr[i] != expected[i]) {
@@ -317,7 +358,9 @@ int test_device_tensor_multi_dtype(Backend &backend) {
       op::load_from_vector(std::move(var_data), var_shape).set_name("var_i32");
     auto var_device = host_var | forch::to_device(backend);
 
-    auto var_ph = op::create_input(var_shape, DType::INT32).set_name("var_i32");
+    auto var_ph =
+      op::create_input(var_shape, DType::INT32, op::InputPlacement::Device)
+        .set_name("var_i32");
     Shape                indices_shape = {2};
     std::vector<int32_t> indices_data  = {1, 2};
     Shape                updates_shape = {2};
@@ -333,16 +376,24 @@ int test_device_tensor_multi_dtype(Backend &backend) {
 
     auto graph = backend.build(forch::Graph({out}).set_name("test_dtype_i32"));
     graph.compile();
-    graph.load();
+    {
+      const auto memory       = graph.memory_requirements();
+      auto       buffer_input = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.input_bytes));
+      auto buffer_output = std::make_shared<forch::Device::Buffer>(
+        device.allocate(memory.output_bytes));
+      graph.load(buffer_input, buffer_output);
+    }
 
     auto idx_t = op::load_from_vector(std::move(indices_data), indices_shape)
                    .set_name("idx_i32");
     auto upd_t = op::load_from_vector(std::move(updates_data), updates_shape)
                    .set_name("upd_i32");
 
-    auto           outputs = graph.run({var_device, idx_t, upd_t});
+    auto outputs      = graph.run({var_device, idx_t, upd_t});
+    auto host_out_i32 = outputs.get("out_i32") | forch::to_host(backend);
     const int32_t *out_ptr =
-      reinterpret_cast<const int32_t *>(outputs.get("out_i32").get_data());
+      reinterpret_cast<const int32_t *>(host_out_i32.get_data());
 
     for (size_t i = 0; i < expected.size(); ++i) {
       if (out_ptr[i] != expected[i]) {
@@ -360,28 +411,29 @@ int test_device_tensor_multi_dtype(Backend &backend) {
 }
 
 int main() {
-  GEBackend backend_impl(AscendDevice::from_env());
+  auto      device = AscendDevice::from_env();
+  GEBackend backend_impl(device);
   Backend   backend = backend_impl;
 
   int r = 0;
 
-  r = test_device_tensor_destructor(backend);
+  r = test_device_tensor_destructor(device, backend);
   if (r != 0)
     return r;
 
-  r = test_to_rejects_non_const(backend);
+  r = test_to_rejects_non_const(device, backend);
   if (r != 0)
     return r;
 
-  r = test_device_tensor_multi_dtype(backend);
+  r = test_device_tensor_multi_dtype(device, backend);
   if (r != 0)
     return r;
 
-  r = test_device_tensor_scatter_update(backend);
+  r = test_device_tensor_scatter_update(device, backend);
   if (r != 0)
     return r;
 
-  r = test_device_tensor_multi_run(backend);
+  r = test_device_tensor_multi_run(device, backend);
   if (r != 0)
     return r;
 

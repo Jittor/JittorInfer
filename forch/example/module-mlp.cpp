@@ -126,13 +126,19 @@ int main(int argc, char **argv) {
       .set_name("input");
   auto output = model->forward(input).set_name("output");
 
-  Backend      backend = GEBackend(AscendDevice::from_env());
+  auto         device  = AscendDevice::from_env();
+  Backend      backend = GEBackend(device);
   forch::Graph graph_ir({output});
   graph_ir.set_name("ge-mlp");
   auto graph = backend.build(graph_ir);
 
   graph.compile();
-  graph.load();
+  const auto graph_memory       = graph.memory_requirements();
+  auto       graph_buffer_input = std::make_shared<forch::Device::Buffer>(
+    device.allocate(graph_memory.input_bytes));
+  auto graph_buffer_output = std::make_shared<forch::Device::Buffer>(
+    device.allocate(graph_memory.output_bytes));
+  graph.load(graph_buffer_input, graph_buffer_output);
 
   std::vector<float> input_data(
     static_cast<size_t>(config.hidden_size * batch));
@@ -146,9 +152,10 @@ int main(int argc, char **argv) {
       {(int64_t)config.hidden_size, (int64_t)batch}, DType::FP32)
       .set_name("input");
 
-  auto outputs = graph.run({input_tensor});
+  auto outputs     = graph.run({input_tensor});
+  auto host_output = outputs[0] | to_host(backend);
 
-  const auto *out_ptr = reinterpret_cast<const float *>(outputs[0].get_data());
+  const auto *out_ptr = reinterpret_cast<const float *>(host_output.get_data());
   int64_t     out_len = config.hidden_size * batch;
   std::cout << "Output (first 8 values):" << std::endl;
 
