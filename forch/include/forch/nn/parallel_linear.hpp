@@ -154,6 +154,22 @@ public:
     is_mxfp8_      = true;
   }
 
+  template <typename BackendT> void convert_bf16_to_mxfp8(BackendT &backend) {
+    if (is_mxfp8_)
+      return;
+    if (is_fp8_) {
+      convert_to_mxfp8(backend);
+      return;
+    }
+    if (weight_->get().dtype() != DType::BF16 || local_in_ % 64 != 0)
+      return;
+    auto [w_mx, s_mx] = backend.upload_mxfp8_from_bf16(weight_->get());
+    fp8_weight_       = std::move(w_mx);
+    fp8_scale_inv_    = std::move(s_mx);
+    is_fp8_           = true;
+    is_mxfp8_         = true;
+  }
+
   void release_fp8_host_weights() {
     fp8_weight_.reset();
     fp8_scale_inv_.reset();
@@ -308,7 +324,8 @@ public:
     return is_mxfp8_;
   }
 
-  template <typename BackendT> void convert_to_mxfp8(BackendT &backend) {
+  template <typename BackendT>
+  void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
     if (merged_fp8_weight_ && merged_fp8_scale_ && !is_mxfp8_) {
       auto [w_mx, s_mx] = backend.upload_mxfp8_from_block128(
         *merged_fp8_weight_, *merged_fp8_scale_);
@@ -324,6 +341,16 @@ public:
       k_proj->convert_to_mxfp8(backend);
       v_proj->convert_to_mxfp8(backend);
       is_mxfp8_ = true;
+    } else if (include_bf16 && !is_mxfp8_ && in_ % 64 == 0
+      && q_proj->raw_weight().dtype() == DType::BF16
+      && k_proj->raw_weight().dtype() == DType::BF16
+      && v_proj->raw_weight().dtype() == DType::BF16) {
+      auto merged_bf16 = op::concat_consts_dim0(
+        {q_proj->raw_weight(), k_proj->raw_weight(), v_proj->raw_weight()});
+      auto [w_mx, s_mx]  = backend.upload_mxfp8_from_bf16(merged_bf16);
+      merged_fp8_weight_ = std::move(w_mx);
+      merged_fp8_scale_  = std::move(s_mx);
+      is_mxfp8_          = true;
     }
   }
 
@@ -490,6 +517,22 @@ public:
     fp8_weight_    = std::move(w_mx);
     fp8_scale_inv_ = std::move(s_mx);
     is_mxfp8_      = true;
+  }
+
+  template <typename BackendT> void convert_bf16_to_mxfp8(BackendT &backend) {
+    if (is_mxfp8_)
+      return;
+    if (is_fp8_) {
+      convert_to_mxfp8(backend);
+      return;
+    }
+    if (weight_->get().dtype() != DType::BF16 || local_in_ % 64 != 0)
+      return;
+    auto [w_mx, s_mx] = backend.upload_mxfp8_from_bf16(weight_->get());
+    fp8_weight_       = std::move(w_mx);
+    fp8_scale_inv_    = std::move(s_mx);
+    is_fp8_           = true;
+    is_mxfp8_         = true;
   }
 
   void load(Loader *loader, const std::string &prefix = "") override {

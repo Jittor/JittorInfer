@@ -102,6 +102,17 @@ public:
     return scatter(row, zeros).set_name(tensor_name() + "_zero");
   }
 
+  /// Fast direct device memset of a single row [row, 0..width), avoiding a
+  /// multi-hundred-op ScatterUpdate graph on every slot admission.
+  bool zero_row_direct(int64_t row) const {
+    if (!data_ || row < 0 || row >= rows_)
+      return false;
+    const size_t row_bytes =
+      static_cast<size_t>(width_) * static_cast<size_t>(element_bytes());
+    return backend_->zero_device_region(
+      *data_, static_cast<size_t>(row) * row_bytes, row_bytes);
+  }
+
 private:
   std::string tensor_name() const {
     return "pool_" + name_;

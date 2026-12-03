@@ -51,8 +51,12 @@ __simd_vf__ inline void AddRmsNormBlockQuantRowVF(__ubuf__ bfloat16_t *xIn,
   Reg::ReduceSum(rstdReg, ssqAcc, mAllF32);
   Reg::Muls(rstdReg, rstdReg, invH, mOneF32);
   Reg::Adds(rstdReg, rstdReg, eps, mOneF32);
-  Reg::Sqrt(rstdReg, rstdReg, mOneF32);
-  Reg::Div(rstdReg, oneReg, rstdReg, mOneF32);
+  static constexpr Reg::SqrtSpecificMode kFastSqrt = {
+    Reg::MaskMergeMode::ZEROING, false, SqrtAlgo::PRECISION_1ULP_FTZ_TRUE};
+  static constexpr Reg::DivSpecificMode kFastDiv = {
+    Reg::MaskMergeMode::ZEROING, false, DivAlgo::PRECISION_1ULP_FTZ_TRUE};
+  Reg::Sqrt<float, &kFastSqrt>(rstdReg, rstdReg, mOneF32);
+  Reg::Div<float, &kFastDiv>(rstdReg, oneReg, rstdReg, mOneF32);
   Reg::Duplicate<float, Reg::HighLowPart::LOWEST>(rstdReg, rstdReg, mAllF32);
 
   // Pass 2: per-128-element block RMSNorm + Dynamic FP8 E4M3FN Quantization
@@ -81,7 +85,7 @@ __simd_vf__ inline void AddRmsNormBlockQuantRowVF(__ubuf__ bfloat16_t *xIn,
     Reg::StoreUnAlign(sPtr, sc, uSc, 1U);
 
     Reg::Maxs(amax, amax, 1e-30F, mOneF32);
-    Reg::Div(invSc, maxReg, amax, mOneF32);
+    Reg::Div<float, &kFastDiv>(invSc, maxReg, amax, mOneF32);
     Reg::Duplicate<float, Reg::HighLowPart::LOWEST>(invSc, invSc, mAllF32);
 
     Reg::Mul(v0, v0, invSc, mAllF32);

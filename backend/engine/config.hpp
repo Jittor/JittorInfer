@@ -26,6 +26,13 @@ struct EngineConfig {
     // Convert Block128 FP8 weights to native Ascend 950 MXFP8 on device load
     bool use_mxfp8 = true;
 
+    // Optionally quantize pure-BF16 Linear weights to native Ascend 950 MXFP8
+    bool bf16_to_mxfp8 = false;
+
+    // Optionally use MXFP8 for main verify/decode lm_head (reuses MTP draft
+    // MXFP8 weights with zero extra HBM; default false for exact BF16 logits)
+    bool mxfp8_lm_head = false;
+
     forch::GEBackend::GEBuildOptions::PrecisionMode ge_precision_mode =
       forch::GEBackend::GEBuildOptions::PrecisionMode::Origin;
 
@@ -36,6 +43,8 @@ struct EngineConfig {
       fused_gdn_attention = j.value("fused_gdn_attention", true);
       fuse_moe            = j.value("fuse_moe", false);
       use_mxfp8           = j.value("use_mxfp8", true);
+      bf16_to_mxfp8       = j.value("bf16_to_mxfp8", false);
+      mxfp8_lm_head       = j.value("mxfp8_lm_head", false);
 
       if (j.contains("ge_precision_mode")) {
         auto mode_str = j["ge_precision_mode"].get<std::string>();

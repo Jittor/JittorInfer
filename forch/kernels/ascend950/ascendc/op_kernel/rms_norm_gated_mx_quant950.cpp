@@ -19,6 +19,12 @@ __simd_vf__ inline void RmsNormGatedFusedVF(__ubuf__ float *xOutF32,
   __ubuf__ bfloat16_t *zInBf, __ubuf__ float *wF32, uint32_t curH, float eps) {
   static constexpr Reg::CastTrait kBf2F32 = {Reg::RegLayout::ZERO,
     Reg::SatMode::SAT, Reg::MaskMergeMode::ZEROING, RoundMode::CAST_NONE};
+  static constexpr Reg::ExpSpecificMode kFastExp = {
+    Reg::MaskMergeMode::ZEROING, ExpAlgo::PRECISION_1ULP_FTZ_TRUE};
+  static constexpr Reg::DivSpecificMode kFastDiv = {
+    Reg::MaskMergeMode::ZEROING, false, DivAlgo::PRECISION_1ULP_FTZ_TRUE};
+  static constexpr Reg::SqrtSpecificMode kFastSqrt = {
+    Reg::MaskMergeMode::ZEROING, false, SqrtAlgo::PRECISION_1ULP_FTZ_TRUE};
 
   Reg::MaskReg mAllF32 = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
   uint32_t     oneCnt  = 1U;
@@ -49,7 +55,7 @@ __simd_vf__ inline void RmsNormGatedFusedVF(__ubuf__ float *xOutF32,
     Reg::Cast<float, bfloat16_t, kBf2F32>(xB0, b2, mAllF32);
     Reg::Cast<float, bfloat16_t, kBf2F32>(xB1, b3, mAllF32);
 
-    // 2. RMSNorm(x, w, eps) in registers
+    // 2. RMSNorm(x, w, eps) in registers (single-instruction hardware vsqrt/vdiv)
     Reg::Mul(tA0, xA0, xA0, mAllF32);
     Reg::Mul(tB0, xB0, xB0, mAllF32);
     Reg::MulAddDst(tA0, xA1, xA1, mAllF32);
@@ -60,10 +66,10 @@ __simd_vf__ inline void RmsNormGatedFusedVF(__ubuf__ float *xOutF32,
     Reg::Muls(tB0, tB0, invHd, mOneF32);
     Reg::Adds(tA0, tA0, eps, mOneF32);
     Reg::Adds(tB0, tB0, eps, mOneF32);
-    Reg::Sqrt(tA0, tA0, mOneF32);
-    Reg::Sqrt(tB0, tB0, mOneF32);
-    Reg::Div(tA0, oneReg, tA0, mOneF32);
-    Reg::Div(tB0, oneReg, tB0, mOneF32);
+    Reg::Sqrt<float, &kFastSqrt>(tA0, tA0, mOneF32);
+    Reg::Sqrt<float, &kFastSqrt>(tB0, tB0, mOneF32);
+    Reg::Div<float, &kFastDiv>(tA0, oneReg, tA0, mOneF32);
+    Reg::Div<float, &kFastDiv>(tB0, oneReg, tB0, mOneF32);
     Reg::Duplicate<float, Reg::HighLowPart::LOWEST>(tA0, tA0, mAllF32);
     Reg::Duplicate<float, Reg::HighLowPart::LOWEST>(tB0, tB0, mAllF32);
 
@@ -77,6 +83,7 @@ __simd_vf__ inline void RmsNormGatedFusedVF(__ubuf__ float *xOutF32,
     Reg::Mul(xB1, xB1, w1, mAllF32);
 
     // 3. Load & cast z, compute SiLU(z) * norm(x) in registers
+    //    (single-instruction hardware vexp + vdiv via PRECISION_1ULP_FTZ_TRUE)
     Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(b0, zInBf + offA);
     Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(b1, zInBf + offA + 64U);
     Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(b2, zInBf + offB);
@@ -94,18 +101,18 @@ __simd_vf__ inline void RmsNormGatedFusedVF(__ubuf__ float *xOutF32,
     Reg::Mins(tA1, tA1, 80.0F, mAllF32);
     Reg::Mins(tB0, tB0, 80.0F, mAllF32);
     Reg::Mins(tB1, tB1, 80.0F, mAllF32);
-    Reg::Exp(tA0, tA0, mAllF32);
-    Reg::Exp(tA1, tA1, mAllF32);
-    Reg::Exp(tB0, tB0, mAllF32);
-    Reg::Exp(tB1, tB1, mAllF32);
+    Reg::Exp<float, &kFastExp>(tA0, tA0, mAllF32);
+    Reg::Exp<float, &kFastExp>(tA1, tA1, mAllF32);
+    Reg::Exp<float, &kFastExp>(tB0, tB0, mAllF32);
+    Reg::Exp<float, &kFastExp>(tB1, tB1, mAllF32);
     Reg::Adds(tA0, tA0, 1.0F, mAllF32);
     Reg::Adds(tA1, tA1, 1.0F, mAllF32);
     Reg::Adds(tB0, tB0, 1.0F, mAllF32);
     Reg::Adds(tB1, tB1, 1.0F, mAllF32);
-    Reg::Div(zA0, zA0, tA0, mAllF32);
-    Reg::Div(zA1, zA1, tA1, mAllF32);
-    Reg::Div(zB0, zB0, tB0, mAllF32);
-    Reg::Div(zB1, zB1, tB1, mAllF32);
+    Reg::Div<float, &kFastDiv>(zA0, zA0, tA0, mAllF32);
+    Reg::Div<float, &kFastDiv>(zA1, zA1, tA1, mAllF32);
+    Reg::Div<float, &kFastDiv>(zB0, zB0, tB0, mAllF32);
+    Reg::Div<float, &kFastDiv>(zB1, zB1, tB1, mAllF32);
 
     Reg::Mul(xA0, xA0, zA0, mAllF32);
     Reg::Mul(xA1, xA1, zA1, mAllF32);

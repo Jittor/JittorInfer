@@ -265,6 +265,28 @@ Tensor GEBackend::move_to_device(const Tensor &tensor) const {
   return impl()->move_to_device(tensor);
 }
 
+bool GEBackend::zero_device_region(
+  const Tensor &tensor, size_t byte_offset, size_t num_bytes) const {
+  const auto *rt = dynamic_cast<const op::GERuntime *>(tensor.get_op());
+  if (rt == nullptr || rt->device_mem == nullptr) {
+    return false;
+  }
+  if (byte_offset > rt->device_mem->size()
+    || num_bytes > rt->device_mem->size() - byte_offset) {
+    throw forch::exception("GEBackend::zero_device_region: range out of bounds");
+  }
+  if (num_bytes > 0) {
+    impl()->device.memset_async(
+      static_cast<uint8_t *>(rt->device_mem->data()) + byte_offset, 0,
+      num_bytes);
+  }
+  return true;
+}
+
+void GEBackend::sync_zero_device() const {
+  impl()->device.sync_memset();
+}
+
 std::pair<Tensor, Tensor> GEBackend::upload_mxfp8_from_block128(
   const Tensor &w_b128, const Tensor &s_b128) {
   return impl()->upload_mxfp8_from_block128(w_b128, s_b128);

@@ -99,6 +99,10 @@ struct GEBackend : public Backend {
 
   Tensor move_to_device(const Tensor &tensor) const override;
 
+  bool zero_device_region(
+    const Tensor &tensor, size_t byte_offset, size_t num_bytes) const override;
+  void sync_zero_device() const override;
+
   /// Convert a Block128 FP8 weight ([N, K] FP8_E4M3) + scale_inv ([N/128, K/128]
   /// BF16/FP32/FP16) into Ascend 950 native MXFP8 ([N, K] FP8_E4M3 + [N, K/64, 2]
   /// FP8_E8M0) directly into NPU HBM with zero persistent Host RAM, returning

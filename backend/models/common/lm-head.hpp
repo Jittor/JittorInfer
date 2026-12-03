@@ -21,7 +21,10 @@ public:
       : ColumnParallelLinear(hidden, vocab, group, false, dtype),
         top_k_(top_k) {}
 
-  template <typename BackendT> void init_mxfp8_draft(BackendT &backend) {
+  template <typename BackendT>
+  void init_mxfp8_draft(BackendT &backend, bool use_for_main = false) {
+    if (use_for_main)
+      use_mxfp8_main_ = true;
     if (draft_mx_w_.has_value() || is_fp8() || local_in_features() % 64 != 0)
       return;
     if (weight().dtype() != forch::DType::BF16)
@@ -32,6 +35,10 @@ public:
   }
 
   forch::op::TopKOutputs forward(const forch::Tensor &hidden) const {
+    if (use_mxfp8_main_ && draft_mx_w_ && draft_mx_s_
+      && hidden.dtype() == forch::DType::BF16) {
+      return forward_topk_draft(hidden, top_k_);
+    }
     return forward_topk(hidden, top_k_);
   }
 
@@ -91,6 +98,7 @@ private:
   }
 
   int64_t                      top_k_;
+  bool                         use_mxfp8_main_ = false;
   std::optional<forch::Tensor> draft_mx_w_;
   std::optional<forch::Tensor> draft_mx_s_;
 };

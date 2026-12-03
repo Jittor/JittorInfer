@@ -30,6 +30,30 @@ void Device::device_to_host(void *dst, const void *src, size_t bytes) const {
   _impl->device_to_host(dst, src, bytes);
 }
 
+void Device::memset(void *dst, int value, size_t bytes) const {
+  if (bytes == 0) {
+    return;
+  }
+  if (dst == nullptr) {
+    throw forch::exception("memset: null pointer with non-zero size");
+  }
+  _impl->memset(dst, value, bytes);
+}
+
+void Device::memset_async(void *dst, int value, size_t bytes) const {
+  if (bytes == 0) {
+    return;
+  }
+  if (dst == nullptr) {
+    throw forch::exception("memset_async: null pointer with non-zero size");
+  }
+  _impl->memset_async(dst, value, bytes);
+}
+
+void Device::sync_memset() const {
+  _impl->sync_memset();
+}
+
 Device::Buffer::Buffer(std::shared_ptr<Impl> owner, void *data, size_t size)
     : _owner(std::move(owner)), _data(data), _size(size) {}
 

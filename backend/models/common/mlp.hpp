@@ -63,7 +63,8 @@ struct MLP : public forch::nn::Module {
     return is_mxfp8_;
   }
 
-  template <typename BackendT> void convert_to_mxfp8(BackendT &backend) {
+  template <typename BackendT>
+  void convert_to_mxfp8(BackendT &backend, bool include_bf16 = false) {
     if (merged_fp8_weight_ && merged_fp8_scale_ && !is_mxfp8_) {
       auto [w_mx, s_mx] = backend.upload_mxfp8_from_block128(
         *merged_fp8_weight_, *merged_fp8_scale_);
@@ -76,9 +77,20 @@ struct MLP : public forch::nn::Module {
       gate_proj->convert_to_mxfp8(backend);
       up_proj->convert_to_mxfp8(backend);
       is_mxfp8_ = true;
+    } else if (include_bf16 && merged_weight_ && !is_mxfp8_
+      && merged_weight_->dtype() == forch::DType::BF16
+      && merged_weight_->shape().size() == 2
+      && merged_weight_->shape()[1] % 64 == 0) {
+      auto [w_mx, s_mx]  = backend.upload_mxfp8_from_bf16(*merged_weight_);
+      merged_fp8_weight_ = std::move(w_mx);
+      merged_fp8_scale_  = std::move(s_mx);
+      merged_weight_.reset();
+      is_mxfp8_ = true;
     }
     if (down_proj->is_fp8()) {
       down_proj->convert_to_mxfp8(backend);
+    } else if (include_bf16) {
+      down_proj->convert_bf16_to_mxfp8(backend);
     }
   }
 
