@@ -103,6 +103,14 @@ public:
   std::pair<Tensor, Tensor> upload_mxfp8_from_block128(
     const Tensor &w_b128, const Tensor &s_b128);
   std::pair<Tensor, Tensor> upload_mxfp8_from_bf16(const Tensor &w_bf16);
+  Tensor upload_device_const(
+    const void *data, size_t bytes, Shape shape, DType dtype);
+  Tensor upload_device_const_chunked(size_t total_bytes, Shape shape,
+    DType dtype,
+    const std::function<void(
+      const std::function<void(size_t, const void *, size_t)> &)> &writer);
+  std::pair<Tensor, Tensor> upload_mxfp8_3d_from_block128(
+    const void *w_b128, const void *s_b128_f32, int64_t E, int64_t N, int64_t K);
 
 private:
   AscendDevice                  device;

@@ -11,8 +11,10 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context) {
   const auto               &s       = x_shape->GetStorageShape();
   const auto               *attrs   = context->GetAttrs();
 
-  const float *eps_p = attrs->GetAttrPointer<float>(0);
-  const float  eps   = eps_p ? *eps_p : 1e-6F;
+  const float   *eps_p  = attrs->GetAttrPointer<float>(0);
+  const int64_t *gt_p   = attrs->GetAttrPointer<int64_t>(1);
+  const float    eps    = eps_p ? *eps_p : 1e-6F;
+  const uint32_t gate_t = (gt_p && *gt_p != 0) ? 1U : 0U;
 
   int64_t total_elems = 1;
   for (size_t i = 0; i < s.GetDimNum(); ++i)
@@ -34,6 +36,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext *context) {
   tiling->tile_h     = tile_h;
   tiling->block_dim  = bdim;
   tiling->eps        = eps;
+  tiling->gate_type  = gate_t;
 
   context->SetBlockDim(bdim);
   size_t *ws = context->GetWorkspaceSizes(1);
@@ -109,6 +112,7 @@ public:
       .Format({ge::FORMAT_ND})
       .UnknownShapeFormat({ge::FORMAT_ND});
     this->Attr("eps").AttrType(OPTIONAL).Float(1e-6F);
+    this->Attr("gate_type").AttrType(OPTIONAL).Int(0);
 
     this->SetInferShape(ge::InferShape).SetInferDataType(ge::InferDataType);
     this->AICore().SetTiling(optiling::TilingFunc);

@@ -9,6 +9,7 @@
 #include "forch/ops.hpp"
 #include "forch/ops/const.hpp"
 #include "forch/ops/function.hpp"
+#include "forch/ops/grouped_mat_mul.hpp"
 #include "forch/ops/input.hpp"
 #include "forch/ops/multi_output.hpp"
 #include "forch/ops/mxfp8_ops.hpp"
@@ -346,7 +347,8 @@ struct GEGraphBuilder : public op::Visitor {
   }
 
   void visit(const op::Function *op, const Tensor &self) override {
-    if (dynamic_cast<const op::QuantMatMul *>(op) != nullptr) {
+    if (dynamic_cast<const op::QuantMatMul *>(op) != nullptr
+      || dynamic_cast<const op::QuantGroupedMatMul *>(op) != nullptr) {
       has_quant_matmul_ = true;
     }
     const auto holders = input_holders(self);

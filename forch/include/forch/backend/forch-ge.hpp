@@ -5,6 +5,7 @@
 #include "forch/graph.hpp"
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -114,6 +115,24 @@ struct GEBackend : public Backend {
   /// MXFP8 ([N, K] FP8_E4M3 + [N, K/64, 2] FP8_E8M0) in low-RAM row chunks
   /// directly into NPU HBM, returning lightweight DeviceConstRef handles.
   std::pair<Tensor, Tensor> upload_mxfp8_from_bf16(const Tensor &w_bf16);
+
+  /// Upload an arbitrary host buffer directly into NPU HBM as a persistent
+  /// DeviceConstRef (zero persistent Host RAM, zero graph-build hashing).
+  Tensor upload_device_const(
+    const void *data, size_t bytes, Shape shape, DType dtype);
+
+  /// Allocate a single contiguous HBM DeviceConstRef of `total_bytes` and let
+  /// `writer` stream chunks directly into HBM via `write_chunk(off, src, len)`.
+  Tensor upload_device_const_chunked(size_t total_bytes, Shape shape,
+    DType dtype,
+    const std::function<void(
+      const std::function<void(size_t, const void *, size_t)> &)> &writer);
+
+  /// Convert a 3D Block128 FP8 expert tensor ([E, N, K] FP8_E4M3 +
+  /// [E, N/128, K/128] FP32) into Ascend 950 native MXFP8 ([E, N, K] FP8_E4M3 +
+  /// [E, N, K/64, 2] FP8_E8M0) directly into NPU HBM in per-expert chunks.
+  std::pair<Tensor, Tensor> upload_mxfp8_3d_from_block128(
+    const void *w_b128, const void *s_b128_f32, int64_t E, int64_t N, int64_t K);
 
   Impl       *impl();
   const Impl *impl() const;

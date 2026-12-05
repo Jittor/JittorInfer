@@ -163,10 +163,12 @@ struct RMSNormZeroCentered : public forch::nn::Module {
 struct RMSNormGated : public forch::nn::Module {
   forch::nn::Parameter *weight;
   float                 eps;
+  bool                  use_sigmoid_gate = false;
 
-  RMSNormGated(
-    int64_t dim, float eps, forch::DType weight_dtype = forch::DType::FP32)
-      : eps(eps) {
+  RMSNormGated(int64_t dim, float eps,
+    forch::DType weight_dtype = forch::DType::FP32,
+    bool use_sigmoid_gate_ = false)
+      : eps(eps), use_sigmoid_gate(use_sigmoid_gate_) {
     weight =
       register_loadable("weight", forch::nn::Parameter({dim}, weight_dtype));
   }
@@ -178,7 +180,9 @@ struct RMSNormGated : public forch::nn::Module {
       ? w
       : w | forch::op::cast(forch::DType::BF16);
     auto n  = forch::op::rms_norm(eps)(x, wb);
-    return forch::op::mul(n, forch::op::silu(gate));
+    auto g  = use_sigmoid_gate ? forch::op::sigmoid()(gate)
+                               : forch::op::silu(gate);
+    return forch::op::mul(n, g);
   }
 };
 
@@ -484,8 +488,9 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
       "A_log", forch::nn::Parameter({num_v_heads}, config.gdn_param_dtype));
     dt_bias = register_loadable(
       "dt_bias", forch::nn::Parameter({num_v_heads}, forch::DType::BF16));
-    norm = register_loadable(
-      "norm", RMSNormGated(head_v_dim, eps, config.gdn_param_dtype));
+    norm = register_loadable("norm",
+      RMSNormGated(head_v_dim, eps, config.gdn_param_dtype,
+        config.output_gate_type == "sigmoid"));
   }
 
   // Packed q|k|v rows (in_proj_qkv, conv1d) take this rank's slice of each
@@ -866,12 +871,13 @@ struct Qwen35GatedDeltaNet : public forch::nn::Module {
       auto wb = w.dtype() == forch::DType::BF16
         ? w
         : (w | forch::op::cast(forch::DType::BF16));
-      auto gq = forch::op::rms_norm_gated_mx_quant950(eps)(o3, z, wb);
+      auto gq = forch::op::rms_norm_gated_mx_quant950(
+        eps, norm->use_sigmoid_gate ? 1 : 0)(o3, z, wb);
       return out_proj->forward_prequant(
         {gq.y, gq.mxscale, gq.y.shape(), out_dtype, true});
     }
-    if (out_proj->is_fp8() && !out_proj->is_mxfp8() && head_v_dim == 128
-      && gdn_out.dtype() == forch::DType::BF16
+    if (!norm->use_sigmoid_gate && out_proj->is_fp8() && !out_proj->is_mxfp8()
+      && head_v_dim == 128 && gdn_out.dtype() == forch::DType::BF16
       && z.dtype() == forch::DType::BF16) {
       auto o3 = gdn_out.dim() == 3
         ? gdn_out

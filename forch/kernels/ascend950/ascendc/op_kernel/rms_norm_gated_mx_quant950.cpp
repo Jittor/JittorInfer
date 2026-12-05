@@ -14,6 +14,7 @@ constexpr uint32_t MAX_TG_ALIGN = 256U;               // multiple of 64 for SIMD
 // Single-pass register-fused BF16->FP32 + RMSNorm(x, w, eps) * SiLU(z) + Abs(out)
 // on Ascend 950 (dav-c310). Keeps x, z, w, rstd, SiLU in vector registers across
 // 2 interleaved heads (h, h+1) per iteration, eliminating ~12 full-tile UB passes!
+template <bool USE_SIGMOID>
 __simd_vf__ inline void RmsNormGatedFusedVF(__ubuf__ float *xOutF32,
   __ubuf__ float *absOutF32, __ubuf__ bfloat16_t *xInBf,
   __ubuf__ bfloat16_t *zInBf, __ubuf__ float *wF32, uint32_t curH, float eps) {
@@ -30,10 +31,13 @@ __simd_vf__ inline void RmsNormGatedFusedVF(__ubuf__ float *xOutF32,
   uint32_t     oneCnt  = 1U;
   Reg::MaskReg mOneF32 = Reg::UpdateMask<float>(oneCnt);
 
-  Reg::RegTensor<float> w0, w1, oneReg;
+  Reg::RegTensor<float> w0, w1, oneReg, oneAllReg;
   Reg::LoadAlign(w0, wF32);
   Reg::LoadAlign(w1, wF32 + 64U);
   Reg::Duplicate(oneReg, 1.0F, mOneF32);
+  if constexpr (USE_SIGMOID) {
+    Reg::Duplicate(oneAllReg, 1.0F, mAllF32);
+  }
 
   Reg::RegTensor<bfloat16_t> b0, b1, b2, b3;
   Reg::RegTensor<float>      xA0, xA1, xB0, xB1;
@@ -109,10 +113,17 @@ __simd_vf__ inline void RmsNormGatedFusedVF(__ubuf__ float *xOutF32,
     Reg::Adds(tA1, tA1, 1.0F, mAllF32);
     Reg::Adds(tB0, tB0, 1.0F, mAllF32);
     Reg::Adds(tB1, tB1, 1.0F, mAllF32);
-    Reg::Div<float, &kFastDiv>(zA0, zA0, tA0, mAllF32);
-    Reg::Div<float, &kFastDiv>(zA1, zA1, tA1, mAllF32);
-    Reg::Div<float, &kFastDiv>(zB0, zB0, tB0, mAllF32);
-    Reg::Div<float, &kFastDiv>(zB1, zB1, tB1, mAllF32);
+    if constexpr (USE_SIGMOID) {
+      Reg::Div<float, &kFastDiv>(zA0, oneAllReg, tA0, mAllF32);
+      Reg::Div<float, &kFastDiv>(zA1, oneAllReg, tA1, mAllF32);
+      Reg::Div<float, &kFastDiv>(zB0, oneAllReg, tB0, mAllF32);
+      Reg::Div<float, &kFastDiv>(zB1, oneAllReg, tB1, mAllF32);
+    } else {
+      Reg::Div<float, &kFastDiv>(zA0, zA0, tA0, mAllF32);
+      Reg::Div<float, &kFastDiv>(zA1, zA1, tA1, mAllF32);
+      Reg::Div<float, &kFastDiv>(zB0, zB0, tB0, mAllF32);
+      Reg::Div<float, &kFastDiv>(zB1, zB1, tB1, mAllF32);
+    }
 
     Reg::Mul(xA0, xA0, zA0, mAllF32);
     Reg::Mul(xA1, xA1, zA1, mAllF32);
@@ -198,6 +209,7 @@ public:
     tileH_     = t.tile_h;
     bdim_      = t.block_dim;
     eps_       = t.eps;
+    gateType_  = t.gate_type;
 
     xGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(x));
     zGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(z));
@@ -278,12 +290,21 @@ public:
       // 1. Register-fused RMSNorm(x, w) * SiLU(z) + Abs(out)
       // Note: curH is always even (multiple of 2; for Qwen3.8 Nv=48, multiple of 8).
       const uint32_t evenH = (curH + 1U) & ~1U;
-      RmsNormGatedFusedVF(
-        reinterpret_cast<__ubuf__ float *>(xF32.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(absF32.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ bfloat16_t *>(xIn.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ bfloat16_t *>(zIn.GetPhyAddr()),
-        reinterpret_cast<__ubuf__ float *>(wF32.GetPhyAddr()), evenH, eps_);
+      if (gateType_ != 0U) {
+        RmsNormGatedFusedVF<true>(
+          reinterpret_cast<__ubuf__ float *>(xF32.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ float *>(absF32.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ bfloat16_t *>(xIn.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ bfloat16_t *>(zIn.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ float *>(wF32.GetPhyAddr()), evenH, eps_);
+      } else {
+        RmsNormGatedFusedVF<false>(
+          reinterpret_cast<__ubuf__ float *>(xF32.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ float *>(absF32.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ bfloat16_t *>(xIn.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ bfloat16_t *>(zIn.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ float *>(wF32.GetPhyAddr()), evenH, eps_);
+      }
       inXQ_.FreeTensor(xIn);
       inZQ_.FreeTensor(zIn);
       PipeBarrier<PIPE_V>();
@@ -330,7 +351,7 @@ public:
   }
 
 private:
-  uint32_t totalRows_, tileH_, bdim_;
+  uint32_t totalRows_, tileH_, bdim_, gateType_;
   float    eps_;
 
   GlobalTensor<bfloat16_t>   xGm_, zGm_, wGm_;

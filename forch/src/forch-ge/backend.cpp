@@ -297,6 +297,24 @@ std::pair<Tensor, Tensor> GEBackend::upload_mxfp8_from_bf16(
   return impl()->upload_mxfp8_from_bf16(w_bf16);
 }
 
+Tensor GEBackend::upload_device_const(
+  const void *data, size_t bytes, Shape shape, DType dtype) {
+  return impl()->upload_device_const(data, bytes, std::move(shape), dtype);
+}
+
+Tensor GEBackend::upload_device_const_chunked(size_t total_bytes, Shape shape,
+  DType dtype,
+  const std::function<void(
+    const std::function<void(size_t, const void *, size_t)> &)> &writer) {
+  return impl()->upload_device_const_chunked(
+    total_bytes, std::move(shape), dtype, writer);
+}
+
+std::pair<Tensor, Tensor> GEBackend::upload_mxfp8_3d_from_block128(
+  const void *w_b128, const void *s_b128_f32, int64_t E, int64_t N, int64_t K) {
+  return impl()->upload_mxfp8_3d_from_block128(w_b128, s_b128_f32, E, N, K);
+}
+
 namespace {
 
 const float *fp8_e4m3fn_lut() {
@@ -670,6 +688,163 @@ std::pair<Tensor, Tensor> GEBackend::Impl::upload_mxfp8_from_bf16(
   reg(wk, std::move(wdmem), ws, DType::FP8_E4M3);
   reg(sk, std::move(sdmem), ss, DType::FP8_E8M0);
 
+  return {op::make_device_const_ref(wk, ws, DType::FP8_E4M3),
+    op::make_device_const_ref(sk, ss, DType::FP8_E8M0)};
+}
+
+Tensor GEBackend::Impl::upload_device_const(
+  const void *data, size_t bytes, Shape shape, DType dtype) {
+  const uint64_t    id  = mxfp8_id_++;
+  const std::string key = "dev_const_" + std::to_string(id);
+  auto dmem = std::make_shared<Device::Buffer>(device.allocate(bytes));
+  if (bytes > 0) {
+    device.host_to_device(dmem->data(), data, bytes);
+  }
+  auto rt = make_rt_tensor_from_device_ptr(
+    dmem->data(), shape, detail::CDtypeDesc(dtype));
+  Tensor t({}, std::make_unique<op::GERuntime>(std::move(rt), std::move(dmem)));
+  t.set_name(key);
+  device_const_cache.emplace(key, std::move(t));
+  return op::make_device_const_ref(key, std::move(shape), dtype);
+}
+
+Tensor GEBackend::Impl::upload_device_const_chunked(size_t total_bytes,
+  Shape shape, DType dtype,
+  const std::function<void(
+    const std::function<void(size_t, const void *, size_t)> &)> &writer) {
+  const uint64_t    id  = mxfp8_id_++;
+  const std::string key = "dev_const_" + std::to_string(id);
+  auto dmem = std::make_shared<Device::Buffer>(device.allocate(total_bytes));
+  auto write_chunk = [&](size_t byte_offset, const void *src, size_t nbytes) {
+    if (byte_offset > total_bytes || nbytes > total_bytes - byte_offset) {
+      throw exception("upload_device_const_chunked: chunk out of bounds");
+    }
+    if (nbytes > 0) {
+      device.host_to_device(
+        static_cast<uint8_t *>(dmem->data()) + byte_offset, src, nbytes);
+    }
+  };
+  writer(write_chunk);
+  auto rt = make_rt_tensor_from_device_ptr(
+    dmem->data(), shape, detail::CDtypeDesc(dtype));
+  Tensor t({}, std::make_unique<op::GERuntime>(std::move(rt), std::move(dmem)));
+  t.set_name(key);
+  device_const_cache.emplace(key, std::move(t));
+  return op::make_device_const_ref(key, std::move(shape), dtype);
+}
+
+std::pair<Tensor, Tensor> GEBackend::Impl::upload_mxfp8_3d_from_block128(
+  const void *w_b128, const void *s_b128_f32, int64_t E, int64_t N, int64_t K) {
+  if (E <= 0 || N <= 0 || K <= 0 || N % 128 != 0 || K % 128 != 0) {
+    throw exception(
+      "upload_mxfp8_3d_from_block128: E/N/K must be positive and N,K % 128 == 0");
+  }
+  const int64_t nb = N / 128;
+  const int64_t kb = K / 128;
+  const int64_t ng = K / 32;
+  const size_t  w_exp_bytes = static_cast<size_t>(N) * static_cast<size_t>(K);
+  const size_t  s_exp_bytes = static_cast<size_t>(N) * static_cast<size_t>(ng);
+  const size_t  total_w     = static_cast<size_t>(E) * w_exp_bytes;
+  const size_t  total_s     = static_cast<size_t>(E) * s_exp_bytes;
+
+  auto wdmem = std::make_shared<Device::Buffer>(device.allocate(total_w));
+  auto sdmem = std::make_shared<Device::Buffer>(device.allocate(total_s));
+
+  constexpr int64_t kChunkE = 16;
+  const int64_t     buf_e   = std::min(E, kChunkE);
+  std::vector<uint8_t> w_chunk(static_cast<size_t>(buf_e) * w_exp_bytes);
+  std::vector<uint8_t> s_chunk(static_cast<size_t>(buf_e) * s_exp_bytes);
+  const float         *lut  = fp8_e4m3fn_lut();
+  const auto          *wsrc = static_cast<const uint8_t *>(w_b128);
+  const auto          *ssrc = static_cast<const float *>(s_b128_f32);
+  const unsigned       nthreads =
+    std::max(1U, std::min(12U, std::thread::hardware_concurrency()));
+
+  for (int64_t e0 = 0; e0 < E; e0 += kChunkE) {
+    const int64_t cur_e = std::min(kChunkE, E - e0);
+    auto          worker = [&](int64_t le0, int64_t le1) {
+      float vals[32];
+      for (int64_t le = le0; le < le1; ++le) {
+        const int64_t  e    = e0 + le;
+        const uint8_t *we   = wsrc + static_cast<size_t>(e) * w_exp_bytes;
+        const float   *se   = ssrc + static_cast<size_t>(e) * static_cast<size_t>(nb * kb);
+        uint8_t       *wdst = w_chunk.data() + static_cast<size_t>(le) * w_exp_bytes;
+        uint8_t       *sdst = s_chunk.data() + static_cast<size_t>(le) * s_exp_bytes;
+        for (int64_t n = 0; n < N; ++n) {
+          const int64_t  bn = n / 128;
+          const uint8_t *wr = we + static_cast<size_t>(n) * static_cast<size_t>(K);
+          uint8_t       *dr = wdst + static_cast<size_t>(n) * static_cast<size_t>(K);
+          uint8_t       *sr = sdst + static_cast<size_t>(n) * static_cast<size_t>(ng);
+          for (int64_t g = 0; g < ng; ++g) {
+            const float    sc   = se[bn * kb + (g / 4)];
+            const uint8_t *src  = wr + g * 32;
+            float          amax = 0.0F;
+            for (int j = 0; j < 32; ++j) {
+              const float v = lut[src[j]] * sc;
+              vals[j]       = v;
+              const float a = std::fabs(v);
+              if (a > amax)
+                amax = a;
+            }
+            if (amax == 0.0F) {
+              sr[g] = 0;
+              std::memset(dr + g * 32, 0, 32);
+            } else {
+              uint32_t bits = 0;
+              std::memcpy(&bits, &amax, sizeof(bits));
+              int e8 = static_cast<int>((bits >> 23U) & 0xFFU) - 8;
+              if (e8 < 0)
+                e8 = 0;
+              if (e8 > 254)
+                e8 = 254;
+              sr[g]             = static_cast<uint8_t>(e8);
+              const float inv_s = std::ldexp(1.0F, 127 - e8);
+              uint8_t    *dst   = dr + g * 32;
+              for (int j = 0; j < 32; ++j) {
+                dst[j] = f32_to_fp8_e4m3fn(vals[j] * inv_s);
+              }
+            }
+          }
+        }
+      }
+    };
+    if (nthreads <= 1 || cur_e < 2) {
+      worker(0, cur_e);
+    } else {
+      std::vector<std::thread> pool;
+      const int64_t            stride = (cur_e + nthreads - 1) / nthreads;
+      for (unsigned t = 0; t < nthreads; ++t) {
+        const int64_t r0 = static_cast<int64_t>(t) * stride;
+        const int64_t r1 = std::min(cur_e, r0 + stride);
+        if (r0 < r1)
+          pool.emplace_back(worker, r0, r1);
+      }
+      for (auto &th : pool)
+        th.join();
+    }
+    device.host_to_device(
+      static_cast<uint8_t *>(wdmem->data()) + static_cast<size_t>(e0) * w_exp_bytes,
+      w_chunk.data(), static_cast<size_t>(cur_e) * w_exp_bytes);
+    device.host_to_device(
+      static_cast<uint8_t *>(sdmem->data()) + static_cast<size_t>(e0) * s_exp_bytes,
+      s_chunk.data(), static_cast<size_t>(cur_e) * s_exp_bytes);
+  }
+
+  const uint64_t    id = mxfp8_id_++;
+  const std::string wk = "mxfp8_3d_w_" + std::to_string(id);
+  const std::string sk = "mxfp8_3d_s_" + std::to_string(id);
+  const Shape       ws{E, N, K};
+  const Shape       ss{E, N, K / 64, 2};
+  auto              reg = [&](const std::string &key,
+               std::shared_ptr<Device::Buffer> dmem, const Shape &sh, DType dt) {
+    auto rt = make_rt_tensor_from_device_ptr(
+      dmem->data(), sh, detail::CDtypeDesc(dt));
+    Tensor t({}, std::make_unique<op::GERuntime>(std::move(rt), std::move(dmem)));
+    t.set_name(key);
+    device_const_cache.emplace(key, std::move(t));
+  };
+  reg(wk, std::move(wdmem), ws, DType::FP8_E4M3);
+  reg(sk, std::move(sdmem), ss, DType::FP8_E8M0);
   return {op::make_device_const_ref(wk, ws, DType::FP8_E4M3),
     op::make_device_const_ref(sk, ss, DType::FP8_E8M0)};
 }

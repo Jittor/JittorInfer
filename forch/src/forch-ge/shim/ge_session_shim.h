@@ -186,7 +186,7 @@ forch_ge_rmsnorm_gq950_output_t forch_ge_create_rms_norm_gated_block_quant950(
 forch_ge_rmsnorm_gq950_output_t forch_ge_create_rms_norm_gated_mx_quant950(
   struct EsCGraphBuilder *owner, struct EsCTensorHolder *x,
   struct EsCTensorHolder *z, struct EsCTensorHolder *weight, float eps,
-  const int64_t *y_dims, size_t y_dim_num, C_DataType y_dtype,
+  int64_t gate_type, const int64_t *y_dims, size_t y_dim_num, C_DataType y_dtype,
   const int64_t *s_dims, size_t s_dim_num, C_DataType s_dtype);
 
 typedef struct {
@@ -228,6 +228,28 @@ struct EsCTensorHolder *forch_ge_create_add_argmax950(
   struct EsCGraphBuilder *owner, struct EsCTensorHolder *base_logits,
   struct EsCTensorHolder *bias, int64_t step_idx, const int64_t *out_dims,
   size_t out_dim_num, C_DataType out_dtype);
+
+struct EsCTensorHolder *forch_ge_create_ple_gather_fp8950(
+  struct EsCGraphBuilder *owner, struct EsCTensorHolder *table,
+  struct EsCTensorHolder *indices, struct EsCTensorHolder *lut,
+  const int64_t *out_dims, size_t out_dim_num, C_DataType out_dtype);
+
+struct EsCTensorHolder *forch_ge_create_hc_mix_post950(
+  struct EsCGraphBuilder *owner, struct EsCTensorHolder *w_logits,
+  struct EsCTensorHolder *h_norm, int64_t hc_count, int64_t hidden_size,
+  const int64_t *out_dims, size_t out_dim_num, C_DataType out_dtype);
+
+typedef struct {
+  struct EsCTensorHolder *new_residual;
+  struct EsCTensorHolder *next_h_norm;
+} forch_ge_hc_combine_norm950_output_t;
+
+forch_ge_hc_combine_norm950_output_t forch_ge_create_hc_combine_norm950(
+  struct EsCGraphBuilder *owner, struct EsCTensorHolder *block_out,
+  struct EsCTensorHolder *residual, struct EsCTensorHolder *inject_logits,
+  struct EsCTensorHolder *next_norm_w, int64_t hc_count, int64_t hidden_size,
+  float eps, int64_t emit_norm, const int64_t *out_dims, size_t out_dim_num,
+  C_DataType out_dtype);
 
 forch_ge_swiglu_gq_output_t forch_ge_create_swiglu_mx_quant(
   struct EsCGraphBuilder *owner, struct EsCTensorHolder *x, int64_t activate_dim,

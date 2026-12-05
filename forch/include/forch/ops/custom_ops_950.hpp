@@ -209,9 +209,12 @@ inline AddRmsNormBlockQuant950Builder add_rms_norm_block_quant950(
  * Outputs: y [T, Nv*128] FP8_E4M3, mxscale [T, (Nv*128)/64, 2] FP8_E8M0
  */
 struct RmsNormGatedMxQuant950Node : public MultiOutputBase {
-  float eps;
+  float   eps;
+  int64_t gate_type; // 0 = silu(z), 1 = sigmoid(z)
 
-  explicit RmsNormGatedMxQuant950Node(float eps_ = 1e-6F) : eps(eps_) {}
+  explicit RmsNormGatedMxQuant950Node(
+    float eps_ = 1e-6F, int64_t gate_type_ = 0)
+      : eps(eps_), gate_type(gate_type_) {}
 
   size_t n_outputs() const override {
     return 2;
@@ -253,19 +256,20 @@ struct RmsNormGatedMxQuant950Outputs {
 };
 
 struct RmsNormGatedMxQuant950Builder {
-  float eps = 1e-6F;
+  float   eps       = 1e-6F;
+  int64_t gate_type = 0;
 
   RmsNormGatedMxQuant950Outputs operator()(
     const Tensor &x, const Tensor &z, const Tensor &weight) const {
-    auto node = std::make_shared<RmsNormGatedMxQuant950Node>(eps);
+    auto node = std::make_shared<RmsNormGatedMxQuant950Node>(eps, gate_type);
     TensorList inputs{x, z, weight};
     return {make_port(node, 0, inputs), make_port(node, 1, inputs)};
   }
 };
 
 inline RmsNormGatedMxQuant950Builder rms_norm_gated_mx_quant950(
-  float eps = 1e-6F) {
-  return {eps};
+  float eps = 1e-6F, int64_t gate_type = 0) {
+  return {eps, gate_type};
 }
 
 /**
@@ -437,6 +441,132 @@ struct AddArgMax950 : public Function {
 
 inline auto add_argmax950(int64_t step_idx = 0) {
   return TensorBuildCurry<2>{std::make_unique<AddArgMax950>(step_idx)};
+}
+
+/**
+ * Custom Ascend 950 64-bit-offset HBM FP8 PLE gather + LUT dequant:
+ * Inputs:  table [N, D] UINT8, indices [T, H_ng] INT64, lut [256] BF16
+ * Output:  out [T, H_ng * D] BF16
+ */
+struct PleGatherFp8950 : public Function {
+  Shape shape(const TensorList &input) const override {
+    if (input.size() != 3)
+      throw exception("ple_gather_fp8950: expects 3 inputs (table, indices, lut)");
+    const auto &ts = input[0].shape();
+    const auto &is = input[1].shape();
+    if (ts.size() != 2 || is.size() != 2)
+      throw exception("ple_gather_fp8950: expects 2D table and 2D indices");
+    return {is[0], is[1] * ts[1]};
+  }
+  DType dtype(const TensorList & /*input*/) const override {
+    return DType::BF16;
+  }
+  void dump(std::ostream &os) const override {
+    os << "PleGatherFp8950()";
+  }
+};
+
+inline auto ple_gather_fp8950() {
+  return TensorBuildCurry<3>{std::make_unique<PleGatherFp8950>()};
+}
+
+/**
+ * Custom Ascend 950 fused Hyper-Connection mix post-op:
+ *   out[t, d] = BF16((1/hc) * sum_c sigmoid(w_logits[t, c*H+d]) * h_norm[t, c*H+d])
+ * Inputs: w_logits [T, hc*H] BF16, h_norm [T, hc*H] BF16
+ * Output: out [T, H] BF16
+ */
+struct HcMixPost950 : public Function {
+  int64_t hc_count;
+  int64_t hidden_size;
+
+  HcMixPost950(int64_t hc_count_, int64_t hidden_size_)
+      : hc_count(hc_count_), hidden_size(hidden_size_) {}
+
+  Shape shape(const TensorList &input) const override {
+    if (input.size() != 2)
+      throw exception("hc_mix_post950: expects 2 inputs (w_logits, h_norm)");
+    const auto &ws = input[0].shape();
+    if (ws.size() != 2 || ws[1] != hc_count * hidden_size)
+      throw exception("hc_mix_post950: invalid input shape");
+    return {ws[0], hidden_size};
+  }
+  DType dtype(const TensorList & /*input*/) const override {
+    return DType::BF16;
+  }
+  void dump(std::ostream &os) const override {
+    os << "HcMixPost950(hc=" << hc_count << ", H=" << hidden_size << ')';
+  }
+};
+
+inline auto hc_mix_post950(int64_t hc_count, int64_t hidden_size) {
+  return TensorBuildCurry<2>{
+    std::make_unique<HcMixPost950>(hc_count, hidden_size)};
+}
+
+/**
+ * Custom Ascend 950 fused Hyper-Connection combine + next GroupedGemmaRMSNorm:
+ *   new_residual[t, c, :] = BF16(residual[t, c, :] + 2*sigmoid(inject_logits[t, c]) * block_out[t, :])
+ *   next_h_norm[t, c, :]  = BF16(rms_norm(new_residual[t, c, :], eps) * next_norm_w[c, :])  (when emit_norm=1)
+ * Inputs:  block_out [T, H], residual [T, hc*H], inject_logits [T, hc], next_norm_w [hc*H] (all BF16)
+ * Outputs: new_residual [T, hc*H] BF16, next_h_norm [T, hc*H] BF16
+ */
+struct HcCombineNorm950Node : public MultiOutputBase {
+  int64_t hc_count;
+  int64_t hidden_size;
+  float   eps;
+  int64_t emit_norm;
+
+  HcCombineNorm950Node(int64_t hc_count_, int64_t hidden_size_,
+    float eps_ = 1e-6F, int64_t emit_norm_ = 1)
+      : hc_count(hc_count_), hidden_size(hidden_size_), eps(eps_),
+        emit_norm(emit_norm_) {}
+
+  size_t n_outputs() const override { return 2; }
+
+  Shape shape(const TensorList &input, size_t /*index*/) const override {
+    if (input.size() != 4)
+      throw exception("hc_combine_norm950: expects 4 inputs");
+    const auto &rs = input[1].shape();
+    if (rs.size() != 2 || rs[1] != hc_count * hidden_size)
+      throw exception("hc_combine_norm950: invalid residual shape");
+    return rs;
+  }
+
+  DType dtype(const TensorList & /*input*/, size_t /*index*/) const override {
+    return DType::BF16;
+  }
+
+  void dump(std::ostream &os) const override {
+    os << "HcCombineNorm950Node(hc=" << hc_count << ", H=" << hidden_size
+       << ", emit_norm=" << emit_norm << ')';
+  }
+};
+
+struct HcCombineNorm950Outputs {
+  Tensor new_residual;
+  Tensor next_h_norm;
+};
+
+struct HcCombineNorm950Builder {
+  int64_t hc_count    = 4;
+  int64_t hidden_size = 2048;
+  float   eps         = 1e-6F;
+  int64_t emit_norm   = 1;
+
+  HcCombineNorm950Outputs operator()(const Tensor &block_out,
+    const Tensor &residual, const Tensor &inject_logits,
+    const Tensor &next_norm_w) const {
+    auto node = std::make_shared<HcCombineNorm950Node>(
+      hc_count, hidden_size, eps, emit_norm);
+    TensorList inputs{block_out, residual, inject_logits, next_norm_w};
+    return {make_port(node, 0, inputs), make_port(node, 1, inputs)};
+  }
+};
+
+inline HcCombineNorm950Builder hc_combine_norm950(int64_t hc_count,
+  int64_t hidden_size, float eps = 1e-6F, int64_t emit_norm = 1) {
+  return {hc_count, hidden_size, eps, emit_norm};
 }
 
 } // namespace forch::op

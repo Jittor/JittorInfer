@@ -59,8 +59,9 @@ __attribute__((constructor)) void register_custom_ops_950() {
       const auto s_dtype =
         forch::detail::CDtypeDesc(op->dtype(ctx.input_tensors, 1)).type;
       auto out = forch_ge_create_rms_norm_gated_mx_quant950(ctx.builder,
-        ctx.inputs[0], ctx.inputs[1], ctx.inputs[2], op->eps, y_shape.data(),
-        y_shape.size(), y_dtype, s_shape.data(), s_shape.size(), s_dtype);
+        ctx.inputs[0], ctx.inputs[1], ctx.inputs[2], op->eps, op->gate_type,
+        y_shape.data(), y_shape.size(), y_dtype, s_shape.data(), s_shape.size(),
+        s_dtype);
       if (out.y == nullptr || out.scale == nullptr) {
         throw forch::exception(
           std::string(
@@ -166,6 +167,59 @@ __attribute__((constructor)) void register_custom_ops_950() {
           + forch_ge_last_error());
       }
       return out;
+    });
+
+  forch::detail::GEOpRegistry::register_op<forch::op::PleGatherFp8950>(
+    [](const forch::detail::GEOpContext &ctx,
+      const forch::op::PleGatherFp8950  *op) {
+      const auto out_shape = op->shape(ctx.input_tensors);
+      const auto out_dtype =
+        forch::detail::CDtypeDesc(op->dtype(ctx.input_tensors)).type;
+      auto *out = forch_ge_create_ple_gather_fp8950(ctx.builder, ctx.inputs[0],
+        ctx.inputs[1], ctx.inputs[2], out_shape.data(), out_shape.size(),
+        out_dtype);
+      if (out == nullptr) {
+        throw forch::exception(
+          std::string("forch-ge: forch_ge_create_ple_gather_fp8950 failed: ")
+          + forch_ge_last_error());
+      }
+      return out;
+    });
+
+  forch::detail::GEOpRegistry::register_op<forch::op::HcMixPost950>(
+    [](const forch::detail::GEOpContext &ctx,
+      const forch::op::HcMixPost950     *op) {
+      const auto out_shape = op->shape(ctx.input_tensors);
+      const auto out_dtype =
+        forch::detail::CDtypeDesc(op->dtype(ctx.input_tensors)).type;
+      auto *out = forch_ge_create_hc_mix_post950(ctx.builder, ctx.inputs[0],
+        ctx.inputs[1], op->hc_count, op->hidden_size, out_shape.data(),
+        out_shape.size(), out_dtype);
+      if (out == nullptr) {
+        throw forch::exception(
+          std::string("forch-ge: forch_ge_create_hc_mix_post950 failed: ")
+          + forch_ge_last_error());
+      }
+      return out;
+    });
+
+  forch::detail::GEOpRegistry::register_multi_op<
+    forch::op::HcCombineNorm950Node>(
+    [](const forch::detail::GEOpContext       &ctx,
+      const forch::op::HcCombineNorm950Node   *op) {
+      const auto out_shape = op->shape(ctx.input_tensors, 0);
+      const auto out_dtype =
+        forch::detail::CDtypeDesc(op->dtype(ctx.input_tensors, 0)).type;
+      auto out = forch_ge_create_hc_combine_norm950(ctx.builder, ctx.inputs[0],
+        ctx.inputs[1], ctx.inputs[2], ctx.inputs[3], op->hc_count,
+        op->hidden_size, op->eps, op->emit_norm, out_shape.data(),
+        out_shape.size(), out_dtype);
+      if (out.new_residual == nullptr || out.next_h_norm == nullptr) {
+        throw forch::exception(
+          std::string("forch-ge: forch_ge_create_hc_combine_norm950 failed: ")
+          + forch_ge_last_error());
+      }
+      return std::vector<EsCTensorHolder *>{out.new_residual, out.next_h_norm};
     });
 }
 

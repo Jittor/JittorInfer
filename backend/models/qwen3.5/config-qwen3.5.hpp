@@ -36,6 +36,7 @@ struct Qwen35Config : public ModelConfig {
   int64_t linear_key_head_dim;
   int64_t linear_value_head_dim;
   int64_t linear_conv_kernel_dim;
+  std::string output_gate_type = "silu";
   // 公共
   int64_t           hidden_size;
   int64_t           intermediate_size;
@@ -97,6 +98,11 @@ private:
     linear_key_head_dim    = text["linear_key_head_dim"].get<int64_t>();
     linear_value_head_dim  = text["linear_value_head_dim"].get<int64_t>();
     linear_conv_kernel_dim = text["linear_conv_kernel_dim"].get<int64_t>();
+    output_gate_type       = text.value("output_gate_type", std::string("silu"));
+    if (output_gate_type != "silu" && output_gate_type != "sigmoid") {
+      throw std::runtime_error(
+        "qwen3_5: unsupported output_gate_type '" + output_gate_type + "'");
+    }
     hidden_size            = text["hidden_size"].get<int64_t>();
     if (is_moe) {
       num_experts           = text.at("num_experts").get<int64_t>();

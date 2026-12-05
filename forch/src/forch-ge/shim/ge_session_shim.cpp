@@ -855,8 +855,8 @@ forch_ge_rmsnorm_gq950_output_t forch_ge_create_rms_norm_gated_block_quant950(
 
 forch_ge_rmsnorm_gq950_output_t forch_ge_create_rms_norm_gated_mx_quant950(
   EsCGraphBuilder *owner, EsCTensorHolder *x, EsCTensorHolder *z,
-  EsCTensorHolder *weight, float eps, const int64_t *y_dims, size_t y_dim_num,
-  C_DataType y_dtype, const int64_t *s_dims, size_t s_dim_num,
+  EsCTensorHolder *weight, float eps, int64_t gate_type, const int64_t *y_dims,
+  size_t y_dim_num, C_DataType y_dtype, const int64_t *s_dims, size_t s_dim_num,
   C_DataType s_dtype) {
   if (owner == nullptr || x == nullptr || z == nullptr || weight == nullptr) {
     set_error(
@@ -884,6 +884,8 @@ forch_ge_rmsnorm_gq950_output_t forch_ge_create_rms_norm_gated_mx_quant950(
       .IrDefAttrs({
         {"eps", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Float",
           ge::es::CreateFrom(eps)},
+        {"gate_type", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Int",
+          ge::es::CreateFrom(gate_type)},
       })
       .InstanceOutputShape("y", y_shape)
       .InstanceOutputDataType("y", static_cast<ge::DataType>(y_dtype))
@@ -1200,6 +1202,164 @@ EsCTensorHolder *forch_ge_create_add_argmax950(EsCGraphBuilder *owner,
     return nullptr;
   }
   return builder.GetTensorHolderFromNode(node, 0);
+}
+
+EsCTensorHolder *forch_ge_create_ple_gather_fp8950(EsCGraphBuilder *owner,
+  EsCTensorHolder *table, EsCTensorHolder *indices, EsCTensorHolder *lut,
+  const int64_t *out_dims, size_t out_dim_num, C_DataType out_dtype) {
+  if (owner == nullptr || table == nullptr || indices == nullptr
+    || lut == nullptr) {
+    set_error("forch_ge_create_ple_gather_fp8950: null required input");
+    return nullptr;
+  }
+  auto                &builder  = *owner;
+  auto                 ge_graph = builder.GetGraph();
+  std::vector<int64_t> out_shape(out_dims, out_dims + out_dim_num);
+
+  auto node =
+    ge::es::CompliantNodeBuilder(ge_graph)
+      .OpType("PleGatherFp8950")
+      .Name(builder.GenerateNodeName("PleGatherFp8950").GetString())
+      .IrDefInputs({
+        {"table", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"indices", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"lut", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+      })
+      .IrDefOutputs({
+        {"out", ge::es::CompliantNodeBuilder::kEsIrOutputRequired, ""},
+      })
+      .InstanceOutputShape("out", out_shape)
+      .InstanceOutputDataType("out", static_cast<ge::DataType>(out_dtype))
+      .InstanceOutputFormat("out", ge::FORMAT_ND)
+      .Build();
+
+  auto link = [&](EsCTensorHolder *src, int dst_idx) -> bool {
+    auto st = ge::es::AddEdgeAndUpdatePeerDesc(
+      *ge_graph, src->GetProducer(), src->GetOutIndex(), node, dst_idx);
+    if (st != ge::GRAPH_SUCCESS) {
+      set_ge_error(st, "PleGatherFp8950 AddEdgeAndUpdatePeerDesc failed");
+      return false;
+    }
+    return true;
+  };
+  if (!link(table, 0) || !link(indices, 1) || !link(lut, 2)) {
+    return nullptr;
+  }
+  return builder.GetTensorHolderFromNode(node, 0);
+}
+
+EsCTensorHolder *forch_ge_create_hc_mix_post950(EsCGraphBuilder *owner,
+  EsCTensorHolder *w_logits, EsCTensorHolder *h_norm, int64_t hc_count,
+  int64_t hidden_size, const int64_t *out_dims, size_t out_dim_num,
+  C_DataType out_dtype) {
+  if (owner == nullptr || w_logits == nullptr || h_norm == nullptr) {
+    set_error("forch_ge_create_hc_mix_post950: null required input");
+    return nullptr;
+  }
+  auto                &builder  = *owner;
+  auto                 ge_graph = builder.GetGraph();
+  std::vector<int64_t> out_shape(out_dims, out_dims + out_dim_num);
+
+  auto node =
+    ge::es::CompliantNodeBuilder(ge_graph)
+      .OpType("HcMixPost950")
+      .Name(builder.GenerateNodeName("HcMixPost950").GetString())
+      .IrDefInputs({
+        {"w_logits", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"h_norm", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+      })
+      .IrDefOutputs({
+        {"out", ge::es::CompliantNodeBuilder::kEsIrOutputRequired, ""},
+      })
+      .IrDefAttrs({
+        {"hc_count", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Int",
+          ge::es::CreateFrom(hc_count)},
+        {"hidden_size", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Int",
+          ge::es::CreateFrom(hidden_size)},
+      })
+      .InstanceOutputShape("out", out_shape)
+      .InstanceOutputDataType("out", static_cast<ge::DataType>(out_dtype))
+      .InstanceOutputFormat("out", ge::FORMAT_ND)
+      .Build();
+
+  auto link = [&](EsCTensorHolder *src, int dst_idx) -> bool {
+    auto st = ge::es::AddEdgeAndUpdatePeerDesc(
+      *ge_graph, src->GetProducer(), src->GetOutIndex(), node, dst_idx);
+    if (st != ge::GRAPH_SUCCESS) {
+      set_ge_error(st, "HcMixPost950 AddEdgeAndUpdatePeerDesc failed");
+      return false;
+    }
+    return true;
+  };
+  if (!link(w_logits, 0) || !link(h_norm, 1)) {
+    return nullptr;
+  }
+  return builder.GetTensorHolderFromNode(node, 0);
+}
+
+forch_ge_hc_combine_norm950_output_t forch_ge_create_hc_combine_norm950(
+  EsCGraphBuilder *owner, EsCTensorHolder *block_out, EsCTensorHolder *residual,
+  EsCTensorHolder *inject_logits, EsCTensorHolder *next_norm_w,
+  int64_t hc_count, int64_t hidden_size, float eps, int64_t emit_norm,
+  const int64_t *out_dims, size_t out_dim_num, C_DataType out_dtype) {
+  if (owner == nullptr || block_out == nullptr || residual == nullptr
+    || inject_logits == nullptr || next_norm_w == nullptr) {
+    set_error("forch_ge_create_hc_combine_norm950: null required input");
+    return {nullptr, nullptr};
+  }
+  auto                &builder  = *owner;
+  auto                 ge_graph = builder.GetGraph();
+  std::vector<int64_t> out_shape(out_dims, out_dims + out_dim_num);
+
+  auto node =
+    ge::es::CompliantNodeBuilder(ge_graph)
+      .OpType("HcCombineNorm950")
+      .Name(builder.GenerateNodeName("HcCombineNorm950").GetString())
+      .IrDefInputs({
+        {"block_out", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"residual", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"inject_logits", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+        {"next_norm_w", ge::es::CompliantNodeBuilder::kEsIrInputRequired, ""},
+      })
+      .IrDefOutputs({
+        {"new_residual", ge::es::CompliantNodeBuilder::kEsIrOutputRequired, ""},
+        {"next_h_norm", ge::es::CompliantNodeBuilder::kEsIrOutputRequired, ""},
+      })
+      .IrDefAttrs({
+        {"hc_count", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Int",
+          ge::es::CreateFrom(hc_count)},
+        {"hidden_size", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Int",
+          ge::es::CreateFrom(hidden_size)},
+        {"eps", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Float",
+          ge::es::CreateFrom(eps)},
+        {"emit_norm", ge::es::CompliantNodeBuilder::kEsAttrOptional, "Int",
+          ge::es::CreateFrom(emit_norm)},
+      })
+      .InstanceOutputShape("new_residual", out_shape)
+      .InstanceOutputDataType("new_residual", static_cast<ge::DataType>(out_dtype))
+      .InstanceOutputFormat("new_residual", ge::FORMAT_ND)
+      .InstanceOutputShape("next_h_norm", out_shape)
+      .InstanceOutputDataType("next_h_norm", static_cast<ge::DataType>(out_dtype))
+      .InstanceOutputFormat("next_h_norm", ge::FORMAT_ND)
+      .Build();
+
+  auto link = [&](EsCTensorHolder *src, int dst_idx) -> bool {
+    auto st = ge::es::AddEdgeAndUpdatePeerDesc(
+      *ge_graph, src->GetProducer(), src->GetOutIndex(), node, dst_idx);
+    if (st != ge::GRAPH_SUCCESS) {
+      set_ge_error(st, "HcCombineNorm950 AddEdgeAndUpdatePeerDesc failed");
+      return false;
+    }
+    return true;
+  };
+  if (!link(block_out, 0) || !link(residual, 1) || !link(inject_logits, 2)
+    || !link(next_norm_w, 3)) {
+    return {nullptr, nullptr};
+  }
+  return {
+    builder.GetTensorHolderFromNode(node, 0),
+    builder.GetTensorHolderFromNode(node, 1),
+  };
 }
 
 } // extern "C"
