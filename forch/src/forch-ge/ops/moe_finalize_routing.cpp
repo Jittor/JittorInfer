@@ -25,7 +25,10 @@ __attribute__((constructor)) void register_op() {
       return EsMoeFinalizeRoutingV2(ctx.inputs[0], ctx.inputs[1],
         /*x1=*/nullptr,
         /*x2=*/nullptr, /*bias=*/nullptr, ctx.inputs[2], ctx.inputs[3],
-        /*drop_pad_mode=*/2);
+        /*x=*/nullptr, /*alpha1=*/nullptr, /*alpha2=*/nullptr, /*v=*/nullptr,
+        /*drop_pad_mode=*/2, /*zero_expert_range=*/nullptr, 0,
+        /*copy_expert_range=*/nullptr, 0, /*constant_expert_range=*/nullptr, 0,
+        /*k=*/1);
     });
 }
 

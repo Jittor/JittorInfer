@@ -76,6 +76,15 @@ struct Backend {
    */
   virtual Tensor move_to_device(const Tensor &tensor) const;
 
+  /// Zero a contiguous byte range inside a device-resident Runtime tensor.
+  /// Returns false if the backend does not support direct device memset.
+  virtual bool zero_device_region(
+    const Tensor & /*tensor*/, size_t /*byte_offset*/, size_t /*num_bytes*/)
+    const {
+    return false;
+  }
+  virtual void sync_zero_device() const {}
+
 protected:
   struct Impl;
   std::shared_ptr<Impl> _impl;

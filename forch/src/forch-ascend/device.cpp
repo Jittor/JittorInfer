@@ -25,7 +25,8 @@ void cleanup(aclError error, const char *operation) noexcept {
 }
 
 struct AscendImpl final : Device::Impl {
-  int32_t id;
+  int32_t     id;
+  aclrtStream memset_stream = nullptr;
 
   explicit AscendImpl(int32_t device_id) : id(device_id) {
     if (id < 0) {
@@ -36,6 +37,14 @@ struct AscendImpl final : Device::Impl {
       check(ret, "aclInit");
     }
     check(aclrtSetDevice(id), "aclrtSetDevice");
+    check(aclrtCreateStream(&memset_stream), "aclrtCreateStream");
+  }
+
+  ~AscendImpl() override {
+    if (memset_stream != nullptr) {
+      cleanup(aclrtDestroyStream(memset_stream), "aclrtDestroyStream");
+      memset_stream = nullptr;
+    }
   }
 
   void *allocate(size_t bytes) const override {
@@ -53,6 +62,16 @@ struct AscendImpl final : Device::Impl {
   void device_to_host(void *dst, const void *src, size_t bytes) const override {
     check(aclrtMemcpy(dst, bytes, src, bytes, ACL_MEMCPY_DEVICE_TO_HOST),
       "aclrtMemcpy D2H");
+  }
+  void memset(void *dst, int value, size_t bytes) const override {
+    check(aclrtMemset(dst, bytes, value, bytes), "aclrtMemset");
+  }
+  void memset_async(void *dst, int value, size_t bytes) const override {
+    check(aclrtMemsetAsync(dst, bytes, value, bytes, memset_stream),
+      "aclrtMemsetAsync");
+  }
+  void sync_memset() const override {
+    check(aclrtSynchronizeStream(memset_stream), "aclrtSynchronizeStream");
   }
 };
 

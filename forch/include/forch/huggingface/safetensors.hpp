@@ -8,6 +8,7 @@ namespace forch::huggingface {
 struct Safetensors {
   explicit Safetensors(const std::string &path);
   Tensor load(const std::string &name);
+  void   drop_page_cache() const;
 
 private:
   struct Impl;

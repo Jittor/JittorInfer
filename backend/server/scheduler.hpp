@@ -67,6 +67,7 @@ struct Slot {
   // Replay history includes already emitted generated tokens. Only its final
   // row may produce a new sample; intermediate replay never advances the RNG.
   std::vector<int64_t> history;
+  std::vector<int64_t> draft_tokens; // K speculative drafts when MTP enabled
   uint64_t             arrival = 0;
   bool                 resumed = false; // Readmitted after preemption.
 
@@ -81,6 +82,7 @@ struct Slot {
     req->generated_ids.clear();
     req->next_token = 0;
     history         = req->prompt_token_ids;
+    draft_tokens.clear();
     // 播种在此（handle_add 已把缺省值填成 cfg.seed，所以这里必然 >= 0）。
     rng.seed(static_cast<uint64_t>(req->sampling.seed));
     mm.clear();
@@ -91,6 +93,7 @@ struct Slot {
     mm.clear();
     status = SlotStatus::FREE;
     history.clear();
+    draft_tokens.clear();
   }
 };
 
@@ -178,9 +181,10 @@ private:
     spdlog::debug(
       "[preempt] request_id={} cursor={}", slot.req->request_id, slot.cursor);
     slot.req->mm_features = runner_->take_request_state(sid);
-    slot.history          = slot.req->prompt_token_ids;
+    slot.history = slot.req->prompt_token_ids;
     slot.history.insert(slot.history.end(), slot.req->generated_ids.begin(),
       slot.req->generated_ids.end());
+    slot.draft_tokens.clear();
     runner_->reset_slot(sid);
     auto pending    = std::move(slot);
     slot            = Slot{};
@@ -245,8 +249,13 @@ private:
   void send_terminal(const std::string &request_id, FinishReason reason,
     std::optional<int64_t> stop_token, OutputSink &transport,
     std::optional<int64_t> last_token = std::nullopt);
+  void send_terminal_tokens(const std::string &request_id, FinishReason reason,
+    std::optional<int64_t> stop_token, OutputSink &transport,
+    const std::vector<int64_t> &tokens);
   void process_new_token(
     size_t i, OutputSink &transport, OutputBatch &out_batch);
+  bool step_speculative_verify(
+    OutputSink &transport, int64_t k_spec, int num_decode);
 
   ServerConfig                         cfg_;
   std::vector<Slot>                    slots_;
@@ -256,6 +265,11 @@ private:
   bool                                 draining_     = false;
   PrefixCacheStats                     prefix_stats_;
   bool                                 stats_pending_ = false;
+  uint64_t                             spec_verify_steps_    = 0;
+  uint64_t                             spec_verify_slots_    = 0;
+  uint64_t                             spec_accepted_tokens_ = 0;
+  double                               spec_verify_ms_       = 0.0;
+  double                               spec_draft_ms_        = 0.0;
   std::unique_ptr<engine::ModelRunner> runner_;
   std::vector<engine::GraphInfo> graph_infos_; // 构造后不变的规划视图
 };
@@ -394,20 +408,26 @@ inline int64_t Scheduler::allocate_slot() {
 inline void Scheduler::send_terminal(const std::string &request_id,
   FinishReason reason, std::optional<int64_t> stop_token, OutputSink &transport,
   std::optional<int64_t> last_token) {
+  std::vector<int64_t> toks;
+  if (reason == FinishReason::Length && last_token)
+    toks.push_back(*last_token);
+  send_terminal_tokens(request_id, reason, stop_token, transport, toks);
+}
+
+inline void Scheduler::send_terminal_tokens(const std::string &request_id,
+  FinishReason reason, std::optional<int64_t> stop_token, OutputSink &transport,
+  const std::vector<int64_t> &tokens) {
   OutputBatch batch = make_output_batch();
   Output      out;
   out.request_id    = request_id;
   out.finish_reason = reason;
   if (stop_token.has_value())
     out.stop_reason_token = *stop_token;
-  // last_token: for Length, the final generated-but-unsent token
-  // (Stop carries its token via stop_reason_token; Abort carries none).
-  if (reason == FinishReason::Length && last_token)
-    out.new_token_ids.push_back(*last_token);
+  if (!tokens.empty()
+    && (reason == FinishReason::Length || reason == FinishReason::Stop))
+    out.new_token_ids = tokens;
   batch.outputs.push_back(std::move(out));
   batch.finished_requests.push_back(request_id);
-  // 枚举顺序 = FinishReason 声明顺序；以前非 Stop/Length 一律记成 "abort"，
-  // 把 Error 也记成了 abort（wire 值一直是对的，只有日志标签错）。
   static const char *kReasonName[] = {
     "stop", "length", "abort", "error", "repetition"};
   spdlog::debug("[request] finish request_id={} reason={}", request_id,
@@ -538,6 +558,11 @@ inline bool Scheduler::step(OutputSink &transport) {
   if (num_prefill == 0 && num_decode == 0)
     return false;
 
+  const int64_t k_spec = runner_->num_speculative_tokens();
+  if (k_spec > 0 && num_prefill == 0 && num_decode > 0)
+    return step_speculative_verify(
+      transport, runner_->verify_spec_tokens(num_decode), num_decode);
+
   auto t0 = std::chrono::high_resolution_clock::now();
 
   // 每步的规划产物：graph_index + 每槽 token 分配（空闲槽 tokens 为空）。
@@ -552,8 +577,10 @@ inline bool Scheduler::step(OutputSink &transport) {
     for (size_t i = 0; i < slots_.size(); ++i) {
       const auto &slot = slots_[i];
       if (slot.status == SlotStatus::DECODING) {
-        limits[i] = 1;
-        ++num_decode;
+        if (k_spec == 0) {
+          limits[i] = 1;
+          ++num_decode;
+        }
       } else if (slot.status == SlotStatus::PREFILLING) {
         const auto remaining =
           static_cast<int64_t>(slot.history.size()) - slot.cursor;
@@ -562,8 +589,13 @@ inline bool Scheduler::step(OutputSink &transport) {
       }
     }
     graph_index = select_graph(limits, num_decode);
-    const auto per_slot_tokens =
+    auto per_slot_tokens =
       build_prefill_tq(graph_infos_[graph_index], limits);
+    if (k_spec > 0) {
+      for (size_t i = 0; i < slots_.size(); ++i)
+        if (slots_[i].status == SlotStatus::DECODING)
+          per_slot_tokens[i] = 0;
+    }
     for (size_t i = 0; i < slots_.size(); ++i) {
       const auto tq = per_slot_tokens[i];
       if (tq == 0)
@@ -644,6 +676,31 @@ inline bool Scheduler::step(OutputSink &transport) {
   if (!out_batch.outputs.empty())
     transport.send_outputs(out_batch);
 
+  if (k_spec > 0) {
+    std::vector<int64_t> next_tokens(slots_.size(), 0);
+    std::vector<bool>    active_mask(slots_.size(), false);
+    std::vector<bool>    prefill_done(slots_.size(), false);
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      if (per_slot_tq[i] <= 0 || slots_[i].is_free())
+        continue;
+      if (slots_[i].status == SlotStatus::PREFILLING) {
+        active_mask[i]  = true;
+        prefill_done[i] = false;
+        next_tokens[i]  = slots_[i].history[slots_[i].cursor];
+      } else if (slots_[i].status == SlotStatus::DECODING && sampled[i] >= 0) {
+        active_mask[i]  = true;
+        prefill_done[i] = true;
+        next_tokens[i]  = sampled[i];
+      }
+    }
+    auto drafts = runner_->mtp_draft_after_prefill(
+      slot_steps, next_tokens, active_mask, prefill_done);
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      if (prefill_done[i] && !slots_[i].is_free())
+        slots_[i].draft_tokens = std::move(drafts[i]);
+    }
+  }
+
   auto t_end    = std::chrono::high_resolution_clock::now();
   int  total_tq = 0;
   for (const auto tq : per_slot_tq)
@@ -657,6 +714,243 @@ inline bool Scheduler::step(OutputSink &transport) {
     std::chrono::duration<double, std::milli>(t_graph - t_build).count(),
     std::chrono::duration<double, std::milli>(t_end - t_graph).count(),
     std::chrono::duration<double, std::milli>(t_end - t0).count());
+  return true;
+}
+
+inline bool Scheduler::step_speculative_verify(
+  OutputSink &transport, int64_t k_spec, int num_decode) {
+  auto    t0 = std::chrono::high_resolution_clock::now();
+  int64_t M  = k_spec + 1;
+
+  std::vector<engine::SlotStep>     verify_steps(slots_.size());
+  std::vector<std::vector<int64_t>> token_bufs(slots_.size());
+  std::vector<int64_t>              start_positions(slots_.size(), -1);
+
+  for (;;) {
+    std::fill(verify_steps.begin(), verify_steps.end(), engine::SlotStep{});
+    std::fill(start_positions.begin(), start_positions.end(), -1);
+    int     cur_dec    = 0;
+    int64_t min_drafts = INT64_MAX;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      if (slots_[i].status != SlotStatus::DECODING)
+        continue;
+      ++cur_dec;
+      min_drafts = std::min<int64_t>(
+        min_drafts, static_cast<int64_t>(slots_[i].draft_tokens.size()));
+    }
+    if (cur_dec == 0)
+      return false;
+    k_spec = runner_->verify_spec_tokens(cur_dec, min_drafts);
+    M      = k_spec + 1;
+    int active_dec = 0;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      if (slots_[i].status != SlotStatus::DECODING)
+        continue;
+      if (static_cast<int64_t>(slots_[i].draft_tokens.size()) < k_spec)
+        throw std::logic_error(
+          "Scheduler: missing speculative draft tokens for decoding slot");
+      token_bufs[i].clear();
+      token_bufs[i].reserve(static_cast<size_t>(M));
+      token_bufs[i].push_back(slots_[i].req->next_token);
+      token_bufs[i].insert(token_bufs[i].end(), slots_[i].draft_tokens.begin(),
+        slots_[i].draft_tokens.begin() + k_spec);
+      start_positions[i] = slots_[i].cursor;
+      verify_steps[i]    = {slots_[i].cursor, token_bufs[i]};
+      ++active_dec;
+    }
+    if (active_dec == 0)
+      return false;
+    if (transport.all_have_capacity(runner_->can_run_verify(verify_steps)))
+      break;
+    int64_t victim = -1, active = 0;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      if (slots_[i].is_free())
+        continue;
+      ++active;
+      if (victim < 0 || slots_[i].arrival > slots_[victim].arrival)
+        victim = static_cast<int64_t>(i);
+    }
+    if (active <= 1)
+      throw std::logic_error(
+        "Scheduler: single request cannot fit configured KV pool (verify)");
+    preempt(victim);
+  }
+
+  auto t_verify0 = std::chrono::high_resolution_clock::now();
+  auto vout      = runner_->step_verify(verify_steps);
+  stats_pending_ = true;
+  auto t_verify1 = std::chrono::high_resolution_clock::now();
+
+  const int64_t        top_k = vout.top_k;
+  std::vector<int64_t> flat_accepted(slots_.size() * static_cast<size_t>(M), -1);
+  for (size_t i = 0; i < slots_.size(); ++i) {
+    if (start_positions[i] < 0 || vout.vals[i].empty())
+      continue;
+    const auto &sp = slots_[i].req->sampling;
+    const auto *vs = vout.vals[i].data();
+    const auto *ix = vout.indices[i].data();
+
+    int64_t count = 0;
+    if (sp.temperature <= 0.0f) {
+      for (int64_t j = 0; j < k_spec; ++j) {
+        const int64_t target_tok = ix[j * top_k];
+        flat_accepted[i * M + count++] = target_tok;
+        if (target_tok != slots_[i].draft_tokens[j])
+          break;
+      }
+      if (count == k_spec
+        && flat_accepted[i * M + k_spec - 1]
+          == slots_[i].draft_tokens[k_spec - 1]) {
+        flat_accepted[i * M + count++] = ix[k_spec * top_k];
+      }
+    } else {
+      bool all_accepted = true;
+      for (int64_t j = 0; j < k_spec; ++j) {
+        const int64_t      k = (sp.top_k > 0) ? std::min(top_k, sp.top_k) : top_k;
+        std::vector<float> copy(vs + j * top_k, vs + j * top_k + k);
+        sampler::Default::Param p{0, sp.top_p, sp.temperature};
+        auto filtered = sampler::Default(p).sample(sampler::Logits(
+          std::span<float>(copy), std::span<const int64_t>(ix + j * top_k, k)));
+        float max_l = filtered.data[0].logit;
+        for (const auto &u : filtered.data)
+          max_l = std::max(max_l, u.logit);
+        std::vector<double> probs(filtered.data.size());
+        double              sum = 0.0;
+        for (size_t idx = 0; idx < filtered.data.size(); ++idx) {
+          probs[idx] = std::exp(static_cast<double>(filtered.data[idx].logit - max_l));
+          sum += probs[idx];
+        }
+        const int64_t draft_tok = slots_[i].draft_tokens[j];
+        double        p_d       = 0.0;
+        int64_t       draft_pos = -1;
+        for (size_t idx = 0; idx < filtered.data.size(); ++idx) {
+          probs[idx] /= sum;
+          if (filtered.data[idx].token_id == draft_tok) {
+            p_d       = probs[idx];
+            draft_pos = static_cast<int64_t>(idx);
+          }
+        }
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        if (uni(slots_[i].rng) < p_d) {
+          flat_accepted[i * M + count++] = draft_tok;
+        } else {
+          if (draft_pos >= 0)
+            probs[static_cast<size_t>(draft_pos)] = 0.0;
+          double rem = 0.0;
+          for (double pr : probs)
+            rem += pr;
+          int64_t chosen = filtered.data[0].token_id;
+          if (rem > 0.0) {
+            double r = uni(slots_[i].rng) * rem;
+            double c = 0.0;
+            for (size_t idx = 0; idx < probs.size(); ++idx) {
+              c += probs[idx];
+              if (r <= c) {
+                chosen = filtered.data[idx].token_id;
+                break;
+              }
+            }
+          }
+          flat_accepted[i * M + count++] = chosen;
+          all_accepted                   = false;
+          break;
+        }
+      }
+      if (all_accepted) {
+        flat_accepted[i * M + count++] = sample_logits(
+          vs + k_spec * top_k, ix + k_spec * top_k, top_k, sp, slots_[i].rng);
+      }
+    }
+  }
+  transport.sync_tokens(flat_accepted);
+
+  auto                              out_batch = make_output_batch();
+  std::vector<std::vector<int64_t>> surviving_accepted(slots_.size());
+  uint64_t                          step_slots = 0, step_acc = 0;
+  for (size_t i = 0; i < slots_.size(); ++i) {
+    if (start_positions[i] < 0)
+      continue;
+    std::vector<int64_t> acc;
+    for (int64_t j = 0; j < M; ++j) {
+      const int64_t tok = flat_accepted[i * M + j];
+      if (tok < 0)
+        break;
+      acc.push_back(tok);
+    }
+    if (acc.empty())
+      continue;
+    ++step_slots;
+    step_acc += static_cast<uint64_t>(acc.size());
+
+    auto                &r = *slots_[i].req;
+    std::vector<int64_t> emitted;
+    emitted.reserve(acc.size());
+    bool terminated = false;
+    for (int64_t tok : acc) {
+      if (r.sampling.is_stop_token(tok)) {
+        send_terminal_tokens(
+          r.request_id, FinishReason::Stop, tok, transport, emitted);
+        free_slot(i);
+        terminated = true;
+        break;
+      }
+      r.generated_ids.push_back(tok);
+      emitted.push_back(tok);
+      slots_[i].cursor += 1;
+      if (r.generated_ids.size() >= static_cast<size_t>(r.sampling.max_tokens)
+        || slots_[i].cursor >= cfg_.max_model_len) {
+        send_terminal_tokens(r.request_id, FinishReason::Length, std::nullopt,
+          transport, emitted);
+        free_slot(i);
+        terminated = true;
+        break;
+      }
+    }
+    if (!terminated) {
+      r.next_token = emitted.back();
+      Output out;
+      out.request_id    = r.request_id;
+      out.new_token_ids = std::move(emitted);
+      out_batch.outputs.push_back(std::move(out));
+      surviving_accepted[i] = std::move(acc);
+    }
+  }
+
+  if (!out_batch.outputs.empty())
+    transport.send_outputs(out_batch);
+
+  auto t_draft0  = std::chrono::high_resolution_clock::now();
+  auto new_draft = runner_->mtp_commit_and_draft(
+    start_positions, surviving_accepted);
+  for (size_t i = 0; i < slots_.size(); ++i) {
+    if (!surviving_accepted[i].empty() && !slots_[i].is_free())
+      slots_[i].draft_tokens = std::move(new_draft[i]);
+  }
+  auto t_end = std::chrono::high_resolution_clock::now();
+
+  const double verify_ms =
+    std::chrono::duration<double, std::milli>(t_verify1 - t_verify0).count();
+  const double draft_ms =
+    std::chrono::duration<double, std::milli>(t_end - t_draft0).count();
+  ++spec_verify_steps_;
+  spec_verify_slots_ += step_slots;
+  spec_accepted_tokens_ += step_acc;
+  spec_verify_ms_ += verify_ms;
+  spec_draft_ms_ += draft_ms;
+  if (spec_verify_steps_ == 10 || spec_verify_steps_ % 64 == 0
+    || !has_active_slots()) {
+    spdlog::info(
+      "[mtp] steps={} slots={} mean_accept={:.3f}/{} avg_verify={:.2f}ms "
+      "avg_draft={:.2f}ms last_verify={:.2f}ms last_draft={:.2f}ms",
+      spec_verify_steps_, num_decode,
+      spec_verify_slots_ > 0
+        ? static_cast<double>(spec_accepted_tokens_)
+          / static_cast<double>(spec_verify_slots_)
+        : 0.0,
+      M, spec_verify_ms_ / static_cast<double>(spec_verify_steps_),
+      spec_draft_ms_ / static_cast<double>(spec_verify_steps_), verify_ms,
+      draft_ms);
+  }
   return true;
 }
 

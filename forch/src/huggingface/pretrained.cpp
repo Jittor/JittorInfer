@@ -17,6 +17,7 @@ struct Pretrained::Impl {
 
   bool                               is_shared;
   std::map<std::string, Safetensors> sf_by_tensor;
+  std::vector<Safetensors>           unique_files;
 
   Impl(const std::string &path) {
     model_path = fs::path(path);
@@ -37,8 +38,9 @@ struct Pretrained::Impl {
       logger()->info(
         "load model '{}' from single safetensors file", model_path.string());
 
-      sf_by_tensor.emplace(
-        "", Safetensors((model_path / "model.safetensors").string()));
+      auto sf = Safetensors((model_path / "model.safetensors").string());
+      unique_files.push_back(sf);
+      sf_by_tensor.emplace("", std::move(sf));
     } else {
       logger()->info(
         "load model '{}' from multiple safetensors files with index file: {}",
@@ -49,7 +51,7 @@ struct Pretrained::Impl {
       index_file >> j;
 
       auto load_safetensors_by_name =
-        [cache = std::map<fs::path, Safetensors>()](
+        [this, cache = std::map<fs::path, Safetensors>()](
           const fs::path &file_name) mutable -> Safetensors {
         auto it = cache.find(file_name);
         if (it != cache.end()) {
@@ -57,6 +59,7 @@ struct Pretrained::Impl {
         }
         auto sf = Safetensors(file_name.string());
         cache.emplace(file_name, sf);
+        unique_files.push_back(sf);
         return sf;
       };
 
@@ -77,6 +80,13 @@ Tensor Pretrained::load(const std::string &name) {
     throw exception(std::string("Tensor not found in model: ") + name);
   }
   return it->second.load(name);
+}
+
+void Pretrained::drop_page_cache() const {
+  if (!impl)
+    return;
+  for (const auto &sf : impl->unique_files)
+    sf.drop_page_cache();
 }
 
 } // namespace forch::huggingface

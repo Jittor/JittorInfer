@@ -62,8 +62,14 @@ struct GEBackend::GEGraph::Impl : Backend::Graph::Impl {
   TensorList run(const TensorList &inputs) override;
 
 private:
+  struct InputDesc {
+    std::string name;
+    bool        auto_h2d = false;
+  };
   std::map<uint64_t, EsCTensorHolder *> pool;
-  TensorList                            input_id_ge_to_forch;
+  std::vector<InputDesc>                input_descs;
+  std::map<size_t, Tensor>              bound_device_consts;
+  std::vector<std::string>              output_names;
   TensorList                            outputs;
   std::string                           graph_name;
 
@@ -82,6 +88,7 @@ struct GEBackend::Impl : Backend::Impl {
 public:
   friend struct GEBackend;
   friend struct GEBackend::GEGraph::Impl;
+  friend struct detail::GEGraphBuilder;
 
   Impl(AscendDevice device, const Options &options);
   ~Impl() override;
@@ -93,11 +100,36 @@ public:
     const forch::Graph &graph, const GEBuildOptions &ge_options);
 
   Tensor move_to_device(const Tensor &tensor) const override;
+  std::pair<Tensor, Tensor> upload_mxfp8_from_block128(
+    const Tensor &w_b128, const Tensor &s_b128);
+  std::pair<Tensor, Tensor> upload_mxfp8_from_bf16(const Tensor &w_bf16);
+  Tensor upload_device_const(
+    const void *data, size_t bytes, Shape shape, DType dtype);
+  Tensor upload_device_const_chunked(size_t total_bytes, Shape shape,
+    DType dtype,
+    const std::function<void(
+      const std::function<void(size_t, const void *, size_t)> &)> &writer);
+  std::pair<Tensor, Tensor> upload_mxfp8_3d_from_block128(
+    const void *w_b128, const void *s_b128_f32, int64_t E, int64_t N, int64_t K);
 
 private:
-  AscendDevice        device;
-  forch_ge_session_t *ge_session = nullptr;
-  uint32_t            graph_cnt  = 0;
+  AscendDevice                  device;
+  forch_ge_session_t           *ge_session = nullptr;
+  uint32_t                      graph_cnt  = 0;
+  uint64_t                      mxfp8_id_  = 0;
+  std::map<std::string, Tensor> device_const_cache;
+  struct ConstHashEntry {
+    std::string cname;
+    Shape       shape;
+    DType       dtype = DType::FP32;
+    const void *buf   = nullptr;
+    uint64_t    sig0  = 0;
+    uint64_t    sig1  = 0;
+  };
+  // Cache content-hash name per large immutable Const op pointer (>= 16 MiB),
+  // validated against (shape, dtype, buffer ptr, head/tail sample bytes) to
+  // make pointer-reuse ABA collisions impossible.
+  std::map<const void *, ConstHashEntry> const_hash_cache;
 
   /// GEInitializeV2 options. Device activation is handled by the caller. Runs
   /// once per process, for the first GEBackend built. Defined in init.cpp.

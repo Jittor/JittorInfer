@@ -41,6 +41,7 @@ struct CountingImpl final : Device::Impl {
     throw forch::exception("injected copy failure");
   }
   void device_to_host(void *, const void *, size_t) const override {}
+  void memset(void *, int, size_t) const override {}
 
 private:
   int &frees;

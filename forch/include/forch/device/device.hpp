@@ -16,6 +16,9 @@ public:
   // this device. Zero bytes is a no-op, including with null pointers.
   void host_to_device(void *dst, const void *src, size_t bytes) const;
   void device_to_host(void *dst, const void *src, size_t bytes) const;
+  void memset(void *dst, int value, size_t bytes) const;
+  void memset_async(void *dst, int value, size_t bytes) const;
+  void sync_memset() const;
 
 protected:
   explicit Device(std::shared_ptr<Impl> impl);

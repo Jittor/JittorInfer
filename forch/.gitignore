@@ -1,4 +1,5 @@
 **/build
+**/build_out
 logs
 local*
 *.local.*
@@ -9,6 +10,7 @@ compile_commands.json
 __pycache__
 
 kernel_meta/
+**/kernel_meta/
 
 fusion_result.json
 ge_check_op.json

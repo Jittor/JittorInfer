@@ -10,6 +10,7 @@ namespace forch::huggingface {
 struct Pretrained : public nn::Loader {
   explicit Pretrained(const std::string &path);
   Tensor load(const std::string &name) override;
+  void   drop_page_cache() const;
 
 private:
   struct Impl;

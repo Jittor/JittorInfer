@@ -19,6 +19,7 @@
 #include "llama/runner-llama.hpp"
 #include "qwen3.5/runner-qwen35.hpp"
 #include "qwen3/runner-qwen3.hpp"
+#include "qwen4/runner-qwen4.hpp"
 
 namespace finer::models {
 
@@ -56,6 +57,8 @@ inline constexpr auto kRunners = std::to_array<RunnerEntry>({
   {"qwen3_5_moe", &detail::build_runner<qwen35::Qwen35Runner>},
   {"qwen3_5_moe_text", &detail::build_runner<qwen35::Qwen35Runner>},
   {"qwen3_5_text", &detail::build_runner<qwen35::Qwen35Runner>},
+  {"qwen4_moe", &detail::build_runner<qwen4::Qwen4Runner>},
+  {"qwen4_moe_text", &detail::build_runner<qwen4::Qwen4Runner>},
 });
 
 inline std::unique_ptr<engine::ModelRunner> load_runner(

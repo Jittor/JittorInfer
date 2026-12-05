@@ -1,4 +1,5 @@
 #include "forch/ops/grouped_mat_mul.hpp"
+#include "forch-ge-common.hpp"
 #include "ge_session_shim.h"
 #include "op-registry.hpp"
 
@@ -98,6 +99,69 @@ __attribute__((constructor)) void register_op() {
         /*per_token_scale=*/nullptr,
         /*y_num=*/1, /*split_item=*/2,
         /*dtype=*/0,
+        /*transpose_weight=*/op->transpose_weight,
+        /*transpose_x=*/false,
+        /*group_type=*/0,
+        /*group_list_type=*/0,
+        /*act_type=*/0, k_tuning, /*tuning_config_num=*/1);
+      return out.y[0];
+    });
+
+  forch::detail::GEOpRegistry::register_op<forch::op::QuantGroupedMatMul>(
+    [](const forch::detail::GEOpContext    &ctx,
+      const forch::op::QuantGroupedMatMul  *op) {
+      auto make_empty_1d = [&ctx](C_DataType dt) {
+        const int64_t zero_dim[1] = {0};
+        EsCTensor    *t = forch_ge_create_tensor(nullptr, 0, zero_dim, 1, dt);
+        if (t == nullptr) {
+          throw forch::exception(
+            std::string("forch-ge: QuantGroupedMatMul make_empty failed: ")
+            + forch_ge_last_error());
+        }
+        EsCTensorHolder *h = EsConst(ctx.builder, t);
+        if (h == nullptr) {
+          throw forch::exception(
+            std::string("forch-ge: QuantGroupedMatMul EsConst failed: ")
+            + forch_ge_last_error());
+        }
+        return h;
+      };
+      EsCTensorHolder *empty_f32[1] = {make_empty_1d(C_DT_FLOAT)};
+      EsCTensorHolder *empty_f16[1] = {make_empty_1d(C_DT_FLOAT16)};
+      EsCTensorHolder *x_list[1]    = {ctx.inputs[0]};
+      EsCTensorHolder *w_list[1]    = {ctx.inputs[1]};
+      EsCTensorHolder *s_list[1]    = {ctx.inputs[3]};
+      const int64_t    k_tuning[1]  = {0};
+      int64_t          dst_dtype    = 1; // BF16
+      switch (op->out_dtype) {
+        case forch::DType::FP16:
+          dst_dtype = 0;
+          break;
+        case forch::DType::BF16:
+          dst_dtype = 1;
+          break;
+        case forch::DType::INT32:
+          dst_dtype = 2;
+          break;
+        case forch::DType::FP32:
+          dst_dtype = 3;
+          break;
+        default:
+          throw forch::exception("forch-ge: QuantGroupedMatMul unsupported out_dtype");
+      }
+
+      auto out = EsGroupedMatmul(
+        /*x=*/x_list, /*x_num=*/1,
+        /*weight=*/w_list, /*weight_num=*/1,
+        /*bias=*/empty_f32, /*bias_num=*/1,
+        /*scale=*/s_list, /*scale_num=*/1,
+        /*offset=*/empty_f32, /*offset_num=*/1,
+        /*antiquant_scale=*/empty_f16, /*antiquant_scale_num=*/1,
+        /*antiquant_offset=*/empty_f16, /*antiquant_offset_num=*/1,
+        /*group_list=*/ctx.inputs[4],
+        /*per_token_scale=*/ctx.inputs[2],
+        /*y_num=*/1, /*split_item=*/2,
+        /*dtype=*/dst_dtype,
         /*transpose_weight=*/op->transpose_weight,
         /*transpose_x=*/false,
         /*group_type=*/0,

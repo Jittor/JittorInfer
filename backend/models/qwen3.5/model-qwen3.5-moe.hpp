@@ -261,9 +261,19 @@ struct Qwen35MoeForCausalLM : public forch::nn::Module {
         engine_config.logits_topk, engine_config.tp, forch::DType::BF16));
   }
 
+  std::pair<forch::op::TopKOutputs, forch::Tensor> forward_with_hidden(
+    const ForwardInputs &in, const std::vector<Qwen35CacheView> &caches,
+    bool fused_gdn) const {
+    auto full_hidden = model->forward(in, caches, fused_gdn);
+    auto hidden      = in.output_rows
+           ? forch::op::index_select(0)(full_hidden, *in.output_rows)
+           : full_hidden;
+    return {lm_head->forward(hidden), std::move(full_hidden)};
+  }
+
   forch::op::TopKOutputs forward(const ForwardInputs &in,
     const std::vector<Qwen35CacheView> &caches, bool fused_gdn) const {
-    return lm_head->forward(model->forward(in, caches, fused_gdn));
+    return forward_with_hidden(in, caches, fused_gdn).first;
   }
 };
 

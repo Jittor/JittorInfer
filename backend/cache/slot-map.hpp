@@ -100,6 +100,9 @@ public:
   /// Allocate pages for this step; must follow a successful can_fit.
   virtual void reserve(const std::vector<int64_t> &counts) = 0;
   virtual void commit(const SlotTokens &tokens)            = 0;
+  /// Rewind a slot's cursor back to new_pos (0 <= new_pos <= positions_[slot]),
+  /// releasing any trailing pages beyond ceil_div(new_pos, block_size).
+  virtual void rewind(int64_t slot, int64_t new_pos) = 0;
   /// Release the slot's references; shared cached data survives until
   /// eviction.
   virtual void reset_slot(int64_t slot) = 0;
@@ -239,6 +242,12 @@ public:
     reserve(counts);
     for (int64_t sid = 0; sid < slots_; ++sid)
       positions_[sid] += counts[sid];
+  }
+  void rewind(int64_t slot, int64_t new_pos) override {
+    check_slot(slot);
+    if (new_pos < 0 || new_pos > positions_[slot])
+      throw std::out_of_range("DenseSlotMap: invalid rewind position");
+    positions_[slot] = new_pos;
   }
   void reset_slot(int64_t slot) override {
     check_slot(slot);
@@ -391,6 +400,23 @@ public:
         ++positions_[sid];
       }
     }
+  }
+
+  void rewind(int64_t slot, int64_t new_pos) override {
+    check_slot(slot);
+    if (new_pos < 0 || new_pos > positions_[slot])
+      throw std::out_of_range("PagedSlotMap: invalid rewind position");
+    if (new_pos == positions_[slot])
+      return;
+    const auto keep = ceil_div(new_pos, block_);
+    auto      &blks = blocks_[slot];
+    while (static_cast<int64_t>(blks.size()) > keep) {
+      manager_->release(blks.back());
+      blks.pop_back();
+    }
+    positions_[slot] = new_pos;
+    if (prefix_[slot].enabled)
+      prefix_[slot] = {};
   }
 
   void reset_slot(int64_t slot) override {

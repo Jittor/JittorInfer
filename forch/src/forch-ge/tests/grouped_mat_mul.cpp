@@ -10,11 +10,17 @@
 #include "forch/ops/grouped_mat_mul.hpp"
 #include "forch/backend/forch-ge.hpp"
 #include "forch/forch.hpp"
+#include "forch/ops/cast.hpp"
 #include "forch/ops/const.hpp"
+#include "forch/ops/dynamic_block_quant.hpp"
 #include "forch/ops/input.hpp"
+#include "forch/ops/mxfp8_ops.hpp"
 
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iostream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -199,6 +205,142 @@ int main() {
   if (rc != 0) {
     return rc;
   }
+
+  // Test QuantGroupedMatMul: Block128 FP8 and MXFP8 on Qwen4 MoE shapes
+  {
+    const int64_t E = 256, N = 1024, K = 2048, M = 16;
+    std::mt19937                          rng(42);
+    std::uniform_real_distribution<float> dist(-0.5F, 0.5F);
+    auto f32_to_bf16 = [](float v) {
+      uint32_t u = 0;
+      std::memcpy(&u, &v, 4);
+      return static_cast<uint16_t>(u >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t b) {
+      uint32_t u = static_cast<uint32_t>(b) << 16;
+      float    v = 0;
+      std::memcpy(&v, &u, 4);
+      return v;
+    };
+    // Build FP8 E4M3 LUT
+    float fp8_lut[256];
+    for (int i = 0; i < 256; ++i) {
+      int s = (i >> 7) & 1, e = (i >> 3) & 0xF, m = i & 7;
+      float v = (e == 15 && m == 7) ? 0.0F
+        : (e == 0 ? std::ldexp(static_cast<float>(m), -9)
+                  : std::ldexp(1.0F + m * 0.125F, e - 7));
+      fp8_lut[i] = s ? -v : v;
+    }
+
+    std::vector<uint8_t> w_fp8(static_cast<size_t>(E * N * K), 0);
+    std::vector<float>   s_f32(static_cast<size_t>(E * (N / 128) * (K / 128)), 0.02F);
+    for (int64_t e = 0; e < E; ++e) {
+      for (int64_t nb = 0; nb < N / 128; ++nb) {
+        for (int64_t kb = 0; kb < K / 128; ++kb) {
+          s_f32[(e * (N / 128) + nb) * (K / 128) + kb] =
+            0.01F + 0.03F * float(nb) + 0.004F * float(kb) + 0.002F * float(e % 5);
+        }
+      }
+    }
+    for (size_t i = 0; i < w_fp8.size(); ++i) {
+      // Deterministic valid non-NaN FP8 bytes in [-1.5, 1.5]
+      int code = static_cast<int>((i * 131 + 17) % 112);
+      w_fp8[i] = static_cast<uint8_t>((i & 1) ? (0x80 | code) : code);
+    }
+    std::vector<float> x_f32(static_cast<size_t>(M * K));
+    for (auto &v : x_f32)
+      v = dist(rng);
+    // Activate 8 experts with 2 rows each
+    std::vector<int64_t> gl(E, 0);
+    int64_t              acc = 0;
+    for (int64_t e = 0; e < E; ++e) {
+      if (e % 32 == 5)
+        acc += 2;
+      gl[e] = acc;
+    }
+
+    // CPU reference
+    std::vector<float> ref(static_cast<size_t>(M * N), 0.0F);
+    int64_t            row0 = 0;
+    for (int64_t e = 0; e < E; ++e) {
+      int64_t row1 = gl[e];
+      for (int64_t m = row0; m < row1; ++m) {
+        for (int64_t n = 0; n < N; ++n) {
+          float sum = 0.0F;
+          for (int64_t k = 0; k < K; ++k) {
+            float sc = s_f32[(e * (N / 128) + n / 128) * (K / 128) + k / 128];
+            float wv = fp8_lut[w_fp8[(e * N + n) * K + k]] * sc;
+            sum += x_f32[m * K + k] * wv;
+          }
+          ref[m * N + n] = sum;
+        }
+      }
+      row0 = row1;
+    }
+
+    auto test_quant_gmm = [&](const char *tag, bool use_mx) -> int {
+      auto in_x  = op::create_input({M, K}, DType::FP32).set_name("x");
+      auto in_gl = op::create_input({E}, DType::INT64).set_name("gl");
+      auto x_bf  = in_x | op::cast(DType::BF16);
+      Tensor y_bf = [&]() {
+        if (!use_mx) {
+          auto w_ref = backend_impl.upload_device_const(
+            w_fp8.data(), w_fp8.size(), {E, N, K}, DType::FP8_E4M3);
+          auto s_ref = backend_impl.upload_device_const(
+            s_f32.data(), s_f32.size() * sizeof(float), {E, N / 128, K / 128},
+            DType::FP32);
+          auto qx = op::dynamic_block_quant(1, 128)(x_bf);
+          return op::quant_grouped_mat_mul(
+            qx.y, w_ref, qx.scale, s_ref, in_gl, DType::BF16, true);
+        }
+        auto [w_mx, s_mx] = backend_impl.upload_mxfp8_3d_from_block128(
+          w_fp8.data(), s_f32.data(), E, N, K);
+        auto qx = op::dynamic_mx_quant(32, DType::FP8_E4M3)(x_bf);
+        return op::quant_grouped_mat_mul(
+          qx.y, w_mx, qx.mxscale, s_mx, in_gl, DType::BF16, true);
+      }();
+      auto y_f32 = (y_bf | op::cast(DType::FP32)).set_name("y");
+      auto g     = backend_impl.build(Graph({y_f32}).set_name(tag),
+            {.precision_mode = GEBackend::GEBuildOptions::PrecisionMode::Origin});
+      g.compile();
+      g.load();
+      auto feed = TensorList{
+        op::load_from_vector(std::vector<float>(x_f32), {M, K}).set_name("x"),
+        op::load_from_vector(std::vector<int64_t>(gl), {E}).set_name("gl"),
+      };
+      auto out = g.run(feed);
+      for (int i = 0; i < 5; ++i)
+        out = g.run(feed);
+      auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < 20; ++i)
+        out = g.run(feed);
+      auto t1 = std::chrono::steady_clock::now();
+      double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / 20.0;
+      const float *py = reinterpret_cast<const float *>(out.get("y").get_data());
+      float max_abs = 0.0F, max_ref = 0.0F;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        max_abs = std::max(max_abs, std::fabs(py[i] - ref[i]));
+        max_ref = std::max(max_ref, std::fabs(ref[i]));
+      }
+      std::cout << "[" << tag << "] M=" << M << " E=" << E << " N=" << N
+                << " K=" << K << " max_abs=" << max_abs
+                << " rel=" << (max_abs / std::max(max_ref, 1e-6F))
+                << " avg=" << us << " us" << std::endl;
+      if (max_abs / std::max(max_ref, 1e-6F) > 0.08F) {
+        std::cerr << tag << " FAILED accuracy check!" << std::endl;
+        return 10;
+      }
+      return 0;
+    };
+
+    rc = test_quant_gmm("quant_gmm_block128_fp8", false);
+    if (rc != 0)
+      return rc;
+    rc = test_quant_gmm("quant_gmm_mxfp8", true);
+    if (rc != 0)
+      return rc;
+  }
+
   std::cout << "GroupedMatmul tests passed." << std::endl;
   return 0;
 }

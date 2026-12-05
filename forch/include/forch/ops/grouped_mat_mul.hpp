@@ -141,4 +141,60 @@ inline GroupedMatMul::Builder grouped_mat_mul(bool transpose_weight = false) {
   return {transpose_weight};
 }
 
+/**
+ * Quantized GroupedMatMul (CANN 9.2 Ascend 950 pergroup-perblock FP8 and MXFP8).
+ *
+ * Inputs (always 5, stacked 3D weight form):
+ *   [0] x               [M, K] FP8_E4M3
+ *   [1] weight          [E, N, K] (transpose_weight=true) or [E, K, N] FP8_E4M3
+ *   [2] per_token_scale [M, K/128] FP32 (Block128) or [M, K/64, 2] FP8_E8M0 (MXFP8)
+ *   [3] weight_scale    [E, N/128, K/128] FP32 (Block128) or [E, N, K/64, 2] FP8_E8M0
+ *   [4] group_list      [E] INT64 (exclusive cumsum, group_list_type=0)
+ * Output:
+ *   y [M, N] out_dtype (BF16 / FP16 / FP32)
+ */
+struct QuantGroupedMatMul : public Function {
+  DType out_dtype;
+  bool  transpose_weight;
+
+  QuantGroupedMatMul(DType out_dtype_ = DType::BF16, bool transpose_weight_ = true)
+      : out_dtype(out_dtype_), transpose_weight(transpose_weight_) {}
+
+  Shape shape(const TensorList &input) const override {
+    if (input.size() != 5) {
+      throw exception("quant_grouped_mat_mul: expects 5 inputs "
+                      "(x, weight, per_token_scale, weight_scale, group_list)");
+    }
+    const Shape &xs = input[0].shape();
+    const Shape &ws = input[1].shape();
+    const Shape &gl = input[4].shape();
+    if (xs.size() != 2 || ws.size() != 3 || gl.size() != 1) {
+      throw exception("quant_grouped_mat_mul: invalid input ranks");
+    }
+    const int64_t e = ws[0];
+    const int64_t n = transpose_weight ? ws[1] : ws[2];
+    const int64_t k = transpose_weight ? ws[2] : ws[1];
+    if (k != xs[1] || gl[0] != e) {
+      throw exception("quant_grouped_mat_mul: incompatible K or E dimensions");
+    }
+    return {xs[0], n};
+  }
+
+  DType dtype(const TensorList & /*input*/) const override {
+    return out_dtype;
+  }
+
+  void dump(std::ostream &os) const override {
+    os << "QuantGroupedMatMul(transpose_weight=" << transpose_weight << ')';
+  }
+};
+
+inline Tensor quant_grouped_mat_mul(const Tensor &x, const Tensor &weight,
+  const Tensor &per_token_scale, const Tensor &weight_scale,
+  const Tensor &group_list, DType out_dtype = DType::BF16,
+  bool transpose_weight = true) {
+  return Tensor({x, weight, per_token_scale, weight_scale, group_list},
+    std::make_unique<QuantGroupedMatMul>(out_dtype, transpose_weight));
+}
+
 } // namespace forch::op

@@ -2,10 +2,14 @@ target_sources(forch-ge PRIVATE
   batched_mat_mul.cpp
   cast.cpp
   cat.cpp
+  causal_conv1d.cpp
+  chunk_gated_delta_rule.cpp
   collective.cpp
   common.cpp
   cumsum.cpp
+  custom_ops_950.cpp
   div.cpp
+  dynamic_block_quant.cpp
   equal.cpp
   exp.cpp
   fused_collective_matmul.cpp
@@ -17,8 +21,10 @@ target_sources(forch-ge PRIVATE
   moe_finalize_routing.cpp
   moe_gating_top_k_softmax.cpp
   moe_init_routing.cpp
+  mxfp8_ops.cpp
   one_hot.cpp
   permute.cpp
+  quant_mat_mul.cpp
   recurrent_gated_delta_rule.cpp
   reduce.cpp
   repeat.cpp
@@ -33,6 +39,9 @@ target_sources(forch-ge PRIVATE
   slice.cpp
   softmax.cpp
   softplus.cpp
+  split.cpp
+  swiglu.cpp
+  swiglu_group_quant.cpp
   topk.cpp
   tril.cpp
   triu.cpp

@@ -41,6 +41,9 @@ struct ForwardInputs {
   cache::AttentionType          attention_type;
   const cache::AttentionInputs *attention = nullptr; // Null without KV layers.
   const cache::GDNInputs       *gdn       = nullptr; // Null without GDN layers.
+  // Optional INT64 [B]: per-slot last-token row indices for compact prefill,
+  // allowing lm_head + TopK to execute on B rows instead of all T rows.
+  std::optional<forch::Tensor>  output_rows;
 };
 
 class CacheRunner : public engine::ModelRunner {
@@ -69,17 +72,47 @@ public:
     const auto  batch = pack(graph_index, slots);
     if (!batch.total)
       return engine::empty_step(slots.size());
+    on_step_packed(batch);
     auto inputs = engine::token_inputs(batch);
+    const bool compact_decode =
+      graph.pack_type == cache::PackType::Compact && graph.per_slot_limit == 1;
     if (slot_map_) {
       slot_map_->reserve(batch.counts);
       attention_->feed(batch.counts, batch.width, graph.pack_type,
-        graph.attention_type, inputs);
+        graph.attention_type, inputs, compact_decode);
     }
     if (gdn_)
-      gdn_->feed(batch.counts, batch.width, graph.pack_type, inputs);
+      gdn_->feed(
+        batch.counts, batch.width, graph.pack_type, inputs, compact_decode);
+    std::vector<int64_t> read_rows = batch.output_rows;
+    if (graph.select_output_rows) {
+      std::vector<int64_t> gather_rows(cfg_.max_num_request, 0);
+      read_rows.assign(cfg_.max_num_request, -1);
+      for (int64_t sid = 0; sid < cfg_.max_num_request; ++sid) {
+        if (batch.output_rows[sid] >= 0) {
+          gather_rows[sid] = batch.output_rows[sid];
+          read_rows[sid]   = sid;
+        }
+      }
+      inputs.push_back(
+        forch::op::load_from_vector(
+          std::move(gather_rows), {cfg_.max_num_request})
+          .set_name("output_rows"));
+    }
     feed_caches(inputs);
     auto outputs = graph.executable->run(inputs);
-    auto out = engine::read_topk(outputs, batch.output_rows, cfg_.logits_topk);
+    engine::StepOutput out;
+    try {
+      out = engine::read_topk(outputs, read_rows, cfg_.logits_topk);
+    } catch (const std::exception &e) {
+      std::string cs;
+      for (size_t s = 0; s < batch.counts.size(); ++s)
+        if (batch.counts[s] > 0)
+          cs += std::to_string(s) + ":" + std::to_string(batch.counts[s]) + " ";
+      spdlog::error("step FAILED: graph_index={} tq={} compact_decode={} counts=[{}] err={}",
+        graph_index, batch.width, compact_decode, cs, e.what());
+      throw;
+    }
     if (slot_map_) {
       cache::SlotTokens tokens(slots.size());
       for (size_t sid = 0; sid < slots.size(); ++sid)
@@ -113,15 +146,15 @@ protected:
   /// Shared token addressing for KV/MLA layers. fused selects block-aligned
   /// storage; paging and prefix reuse follow engine.kv_cache. GDN state is
   /// per slot and has no prefix reuse, so recurrent models disable it.
-  void create_slot_map(
-    bool fused, cache::AttentionVariant variant, bool prefix_reuse = true) {
+  void create_slot_map(bool fused, cache::AttentionVariant variant,
+    bool prefix_reuse = true, int64_t extra_capacity = 0) {
     const auto &kv = cfg_.kv_cache;
     if (kv.paged && !fused)
       spdlog::warn("kv_cache.paged requires fuse_attention; eager attention "
                    "uses dense storage");
     cache::SlotMapConfig map;
     map.slots           = cfg_.max_num_request;
-    map.capacity        = cfg_.n_context;
+    map.capacity        = cfg_.n_context + extra_capacity;
     map.block_size      = fused ? kv.block_size : 0;
     map.paged           = fused && kv.paged;
     map.num_pages       = kv.num_pages;
@@ -144,23 +177,34 @@ protected:
 
   struct GraphSpec {
     std::string          name;
-    int64_t              tokens         = 0;
-    int64_t              per_slot_limit = 0; // 0 = unlimited.
-    cache::AttentionType attention_type = cache::AttentionType::Eager;
-    cache::PackType      pack_type      = cache::PackType::Compact;
+    int64_t              tokens             = 0;
+    int64_t              per_slot_limit     = 0; // 0 = unlimited.
+    cache::AttentionType attention_type     = cache::AttentionType::Eager;
+    cache::PackType      pack_type          = cache::PackType::Compact;
+    bool                 select_output_rows = false;
   };
 
   /// Build, compile and register one logits graph. extra_outputs lets a
   /// runner attach side-effect trackers (GDN write-back) after forward.
   void build_graph(const GraphSpec &spec, const Forward &forward,
     const std::function<void(forch::TensorList &)> &extra_outputs = {}) {
+    std::optional<forch::Tensor> out_rows;
+    if (spec.select_output_rows) {
+      out_rows = forch::op::create_input({cfg_.max_num_request},
+                   forch::DType::INT64)
+                   .set_name("output_rows");
+    }
+    const bool compact_decode =
+      spec.pack_type == cache::PackType::Compact && spec.per_slot_limit == 1;
     ForwardInputs in{forch::op::create_input({spec.tokens}, forch::DType::INT64)
                        .set_name("input_ids"),
       forch::op::create_input({spec.tokens}, forch::DType::INT64)
         .set_name("position_ids"),
       spec.attention_type,
-      attention_ ? &attention_->inputs(spec.tokens) : nullptr,
-      gdn_ ? &gdn_->inputs(spec.tokens) : nullptr};
+      attention_ ? &attention_->inputs(spec.tokens, compact_decode) : nullptr,
+      gdn_ ? &gdn_->inputs(spec.tokens, spec.pack_type, compact_decode)
+           : nullptr,
+      std::move(out_rows)};
     // Values and indices come from one TopK kernel, so rows correspond.
     auto topk    = forward(in);
     auto vals    = topk.values | forch::op::cast(forch::DType::FP32);
@@ -180,7 +224,8 @@ protected:
     exec->compile();
     exec->load();
     graph_infos_.push_back({spec.name, spec.tokens, spec.per_slot_limit, true});
-    graphs_.push_back({spec.attention_type, spec.pack_type, std::move(exec)});
+    graphs_.push_back({spec.attention_type, spec.pack_type,
+      spec.per_slot_limit, spec.select_output_rows, std::move(exec)});
     spdlog::info("{}: graph compiled (tq={}, per-slot={}, attention={})",
       spec.name, spec.tokens, spec.per_slot_limit,
       static_cast<int>(spec.attention_type));
@@ -216,6 +261,15 @@ protected:
   virtual void feed_caches(forch::TensorList &inputs) const = 0;
   /// Device work needed before a newly admitted request's first token.
   virtual void on_admit(int64_t) {}
+  /// Hook invoked right after pack() in step() with the packed token layout.
+  virtual void on_step_packed(const engine::TokenBatch &) {}
+
+  cache::SlotMap           *slot_map() { return slot_map_.get(); }
+  const cache::SlotMap     *slot_map() const { return slot_map_.get(); }
+  cache::AttentionMetadata *attention() { return attention_.get(); }
+  const cache::AttentionMetadata *attention() const { return attention_.get(); }
+  cache::GDNMetadata       *gdn() { return gdn_.get(); }
+  const cache::GDNMetadata *gdn() const { return gdn_.get(); }
 
   /// Keep weights, the checkpoint mapping and caches alive for the graphs.
   /// Resources are released in reverse registration order after every graph
@@ -259,6 +313,8 @@ private:
   struct ExecutionGraph {
     cache::AttentionType                       attention_type;
     cache::PackType                            pack_type;
+    int64_t                                    per_slot_limit     = 0;
+    bool                                       select_output_rows = false;
     std::unique_ptr<forch::GEBackend::GEGraph> executable;
   };
   std::vector<ExecutionGraph> graphs_;

@@ -79,11 +79,18 @@ public:
 
   /// Overwrite every row in order (recurrent state already in slot order).
   forch::Tensor overwrite(const forch::Tensor &updates) {
-    std::vector<int64_t> iota(static_cast<size_t>(rows_));
-    for (int64_t i = 0; i < rows_; ++i)
+    return overwrite_prefix(updates, rows_);
+  }
+
+  /// Overwrite the first `count` rows [0, count) in order.
+  forch::Tensor overwrite_prefix(const forch::Tensor &updates, int64_t count) {
+    if (count <= 0 || count > rows_)
+      throw forch::exception("Pool: invalid overwrite_prefix count");
+    std::vector<int64_t> iota(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i)
       iota[i] = i;
-    return scatter(forch::op::load_from_vector(std::move(iota), {rows_}),
-      updates | forch::op::reshape({rows_, width_}));
+    return scatter(forch::op::load_from_vector(std::move(iota), {count}),
+      updates | forch::op::reshape({count, width_}));
   }
 
   /// Zero the row selected by INT64 [1] on device. load_from_buffer does not
@@ -93,6 +100,17 @@ public:
     auto zeros = forch::op::load_from_buffer(
       forch::Buffer(zero_row_.data()), {1, width_}, dtype_);
     return scatter(row, zeros).set_name(tensor_name() + "_zero");
+  }
+
+  /// Fast direct device memset of a single row [row, 0..width), avoiding a
+  /// multi-hundred-op ScatterUpdate graph on every slot admission.
+  bool zero_row_direct(int64_t row) const {
+    if (!data_ || row < 0 || row >= rows_)
+      return false;
+    const size_t row_bytes =
+      static_cast<size_t>(width_) * static_cast<size_t>(element_bytes());
+    return backend_->zero_device_region(
+      *data_, static_cast<size_t>(row) * row_bytes, row_bytes);
   }
 
 private:

@@ -25,6 +25,7 @@ __attribute__((constructor)) void register_ops() {
     forch::op::ge::MoeInitRoutingNode>(
     [](const forch::detail::GEOpContext       &ctx,
       const forch::op::ge::MoeInitRoutingNode *op) {
+      const int64_t active_expert_range[2] = {0, op->expert_num};
       auto out = EsMoeInitRoutingV3(
         /*x*/ ctx.inputs[0],
         /*expert_idx*/ ctx.inputs[1],
@@ -37,8 +38,8 @@ __attribute__((constructor)) void register_ops() {
         /*expert_tokens_num_type*/ 0,
         /*expert_tokens_num_flag*/ true,
         /*quant_mode*/ -1,
-        /*active_expert_range*/ nullptr,
-        /*active_expert_range_num*/ 0,
+        /*active_expert_range*/ active_expert_range,
+        /*active_expert_range_num*/ 2,
         /*row_idx_type*/ 0);
       return std::vector<EsCTensorHolder *>{out.expanded_x,
         out.expanded_row_idx, out.expert_tokens_count_or_cumsum};

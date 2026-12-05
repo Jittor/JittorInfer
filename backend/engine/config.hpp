@@ -23,6 +23,16 @@ struct EngineConfig {
     // fused MoE pipeline (gate + sparse dispatch); false = generic eager chain
     bool fuse_moe = false;
 
+    // Convert Block128 FP8 weights to native Ascend 950 MXFP8 on device load
+    bool use_mxfp8 = true;
+
+    // Optionally quantize pure-BF16 Linear weights to native Ascend 950 MXFP8
+    bool bf16_to_mxfp8 = false;
+
+    // Optionally use MXFP8 for main verify/decode lm_head (reuses MTP draft
+    // MXFP8 weights with zero extra HBM; default false for exact BF16 logits)
+    bool mxfp8_lm_head = false;
+
     forch::GEBackend::GEBuildOptions::PrecisionMode ge_precision_mode =
       forch::GEBackend::GEBuildOptions::PrecisionMode::Origin;
 
@@ -32,6 +42,9 @@ struct EngineConfig {
       fuse_attention      = j.value("fuse_attention", false);
       fused_gdn_attention = j.value("fused_gdn_attention", true);
       fuse_moe            = j.value("fuse_moe", false);
+      use_mxfp8           = j.value("use_mxfp8", true);
+      bf16_to_mxfp8       = j.value("bf16_to_mxfp8", false);
+      mxfp8_lm_head       = j.value("mxfp8_lm_head", false);
 
       if (j.contains("ge_precision_mode")) {
         auto mode_str = j["ge_precision_mode"].get<std::string>();
@@ -111,6 +124,13 @@ struct EngineConfig {
   // -1 means all layers
   int64_t n_model_layers = -1;
 
+  // Speculative decoding draft tokens per step (0 = disabled, MTP: 1..3,
+  // DSpark2: auto-inferred from draft_model_path's block_size when 0).
+  int64_t num_speculative_tokens = 0;
+
+  // Optional external draft model checkpoint path (e.g. DSpark2 draft model).
+  std::string draft_model_path;
+
   // Tensor-parallel group. JSON gives only the size; bin/ fills in the rank
   // after checking it against the launched MPI world.
   forch::ProcessGroup tp;
@@ -143,8 +163,13 @@ struct EngineConfig {
       throw std::invalid_argument(
         "EngineConfig: max_num_request 必须为正且 max_num_batched_tokens 必须 "
         ">= max_num_request");
-    n_model_layers = j.value("n_model_layers", -1);
-    tp             = forch::ProcessGroup(0, j.value("tensor_parallel_size", 1));
+    n_model_layers         = j.value("n_model_layers", -1);
+    num_speculative_tokens = j.value("num_speculative_tokens", int64_t{0});
+    if (num_speculative_tokens < 0 || num_speculative_tokens > 16)
+      throw std::invalid_argument(
+        "EngineConfig: num_speculative_tokens must be in [0, 16]");
+    draft_model_path = j.value("draft_model_path", std::string{});
+    tp = forch::ProcessGroup(0, j.value("tensor_parallel_size", 1));
   }
 };
 
